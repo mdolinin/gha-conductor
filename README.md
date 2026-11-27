@@ -217,7 +217,7 @@ A hook fires on a push when **all** of the following hold:
 - `commitMessageContainsAny` is absent, or some commit message in the push contains one of the entries (case-sensitive substring, no regex)
 
 `pusherIsAny` is required. `commitMessageContainsAny` entries must be at least 3 characters long. `directPush` is allowed only under `onBranchMerge`.
-Invalid `directPush` config in a hook that arrives without a PR is not stored, so the hook does not fire on pushes.
+An invalid `directPush` is reported as an annotation on the PR check. When hooks are loaded without PR validation (on a push, or with the `gha-conductor:load` label), an invalid `directPush` is ignored with a warning: the hook is still stored and still fires on PR merges, but never on pushes.
 
 Behavior to be aware of:
 
@@ -226,11 +226,13 @@ Behavior to be aware of:
 - Pushes to branches whose hooks are not cached yet trigger nothing.
 - A hook runs at most once per merge commit sha, whichever of the PR merge path and the push path handles it first.
   This relies on the pushed sha being equal to the PR's `merge_commit_sha`, which holds for merges, squashes and rebases created by GitHub.
-  The `pr-merge` check then says the other path already handled it.
-- A push that is a merge of a pull request into that branch is left to the PR merge path.
+  If the push path comes second, `push-status` says "Already triggered by the pull request merge; see pr-merge."
+  If the PR path comes second, `pr-merge` says "Already triggered by a direct push of this commit; see push-status."
+- A push that is a merge of a pull request into that branch is left to the PR merge path. A push counts as a PR merge when GitHub reports a merged PR for the pushed commit with `merge_commit_sha` equal to the pushed sha and `base.ref` equal to the branch. If that lookup fails with an API error, nothing triggers for that push (fails closed).
+- Pushes with no commits (for example creating a branch at an existing sha), tag pushes, and branch deletes never trigger.
 - The `push-status` check is created only when at least one hook matches.
 - For pushes of 20 or more commits, and for force pushes that are not new branches, changed files come from the compare API.
-  GitHub limits it to 300 files and 250 commits.
+  GitHub documents up to 300 changed files and up to 250 commits per comparison. The file list comes from the first page only, and a warning is logged when it reaches 300.
 - A failed-run PR comment is not posted for push runs, because there is no PR.
 
 ### Variables passed to pipelines
@@ -246,7 +248,7 @@ Push runs use the same variable names as PR runs, so existing shared pipelines w
 | `PR_ACTION`                                                            | `"push"`                                                   |
 | `TRIGGER_EVENT`                                                        | `"push"` (`"pull_request"` on PR merge runs)               |
 | `PUSH_BEFORE_SHA`, `PUSH_AFTER_SHA`, `PUSH_BRANCH`, `PUSH_PUSHER`, `PUSH_FORCED` | from the push payload (`PUSH_FORCED` is `"true"` or `"false"`) |
-| `CONCURRENCY_KEY`                                                      | `<hook name prefix>-<branch>` (also set on PR merge runs)  |
+| `CONCURRENCY_KEY`                                                      | `<teamNamespace>-<moduleName>-<hook name>-<branch>` (also set on PR merge runs)  |
 
 `TRIGGER_EVENT` and `CONCURRENCY_KEY` are set only for `onBranchMerge` runs. Pipeline `params` can override `CONCURRENCY_KEY`.
 Pipelines that comment on `PR_NUMBER` must guard on `PR_NUMBER != ''`.

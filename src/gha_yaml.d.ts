@@ -83,7 +83,7 @@ export type TheFileChangesMatchAnySchema1 =
  */
 export type ThePusherIsAnySchema = [string, ...string[]];
 /**
- * Optional substrings; the head commit message must contain at least one.
+ * Optional substrings; any commit message in the push must contain at least one.
  *
  * @minItems 1
  */
