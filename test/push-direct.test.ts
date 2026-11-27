@@ -228,6 +228,29 @@ describe("direct push triggers", () => {
         expect(runWorkflowForContextMock).not.toHaveBeenCalled();
     }, timeout);
 
+    it("snapshot newer than before dispatches nothing and skips the PR lookup", async () => {
+        const cached = "3".repeat(40);
+        findCandidateHooksMock.mockResolvedValue(snapshotOf(directHook({branch_head_sha: cached})));
+        const mock = nockPush()
+            .get(`/repos/example-org/example-repo/compare/${cached}...${pushDirectPayload.before}`)
+            .query({per_page: 1})
+            .reply(200, {status: "behind"});
+        await probot.receive({name: "push", payload: pushDirectPayload});
+        expect(mock.pendingMocks()).toStrictEqual([]);
+        expect(isPullRequestMergeMock).not.toHaveBeenCalled();
+        expect(createPRCheckMock).not.toHaveBeenCalled();
+        expect(runWorkflowForContextMock).not.toHaveBeenCalled();
+    }, timeout);
+
+    it("new branch push dispatches nothing", async () => {
+        findCandidateHooksMock.mockResolvedValue(snapshotOf(directHook()));
+        nockPush();
+        const payload = {...clone(pushDirectPayload), before: "0".repeat(40)};
+        await probot.receive({name: "push", payload});
+        expect(createPRCheckMock).not.toHaveBeenCalled();
+        expect(runWorkflowForContextMock).not.toHaveBeenCalled();
+    }, timeout);
+
     it("no matching files after filter creates no check", async () => {
         findCandidateHooksMock.mockResolvedValue(snapshotOf(directHook({file_changes_matcher: "apps/other-app/**"})));
         nockPush();

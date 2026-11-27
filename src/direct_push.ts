@@ -49,6 +49,67 @@ export class DirectPush {
         return groups;
     }
 
+    /**
+     * Drops candidates whose snapshot is newer than `before`, so a push is never authorized by hooks that a later
+     * state of the branch loaded. A row's branch_head_sha is the sha the cache was loaded at; it only advances when
+     * hook files change, so `before` may be equal to it or ahead of it. Candidates cached at `after` (this push
+     * already reloaded them), with `before` behind or diverged from the cached sha, or whose compare call fails
+     * (fail closed) are dropped. Rows without branch_head_sha (loaded before it was recorded) are kept. A push
+     * that creates the branch (`before` all zeros) has no pre-push config, so every candidate is dropped.
+     */
+    async dropNewerThanBefore(octokit: InstanceType<typeof ProbotOctokit>, owner: string, repo: string,
+                              candidates: Map<string, GhaHook[]>, before: string, after: string): Promise<Map<string, GhaHook[]>> {
+        if (before === ZERO_SHA) {
+            this.log.info(`Push to a new branch in ${owner}/${repo} has no pre-push config. No direct push hooks will be triggered`);
+            return new Map();
+        }
+        const accepted = new Map<string, boolean>();
+        for (const hooks of candidates.values()) {
+            for (const hook of hooks) {
+                const cached = hook.branch_head_sha;
+                if (cached && !accepted.has(cached)) {
+                    accepted.set(cached, await this.isCachedAtOrBefore(octokit, owner, repo, cached, before, after));
+                }
+            }
+        }
+        const result = new Map<string, GhaHook[]>();
+        let legacyWarned = false;
+        for (const [prefix, hooks] of candidates) {
+            const kept = hooks.filter(hook => {
+                if (!hook.branch_head_sha) {
+                    if (!legacyWarned) {
+                        this.log.warn(`Direct push hooks in ${owner}/${repo} have no recorded branch head sha; accepting them without a snapshot age check`);
+                        legacyWarned = true;
+                    }
+                    return true;
+                }
+                return accepted.get(hook.branch_head_sha) === true;
+            });
+            if (kept.length > 0) {
+                result.set(prefix, kept);
+            }
+        }
+        return result;
+    }
+
+    private async isCachedAtOrBefore(octokit: InstanceType<typeof ProbotOctokit>, owner: string, repo: string,
+                                     cached: string, before: string, after: string): Promise<boolean> {
+        if (cached === after) {
+            this.log.warn(`Direct push hooks in ${owner}/${repo} were loaded at the pushed commit ${after}, not before it; dropping them`);
+            return false;
+        }
+        try {
+            const {data} = await octokit.rest.repos.compareCommitsWithBasehead({owner, repo, basehead: `${cached}...${before}`, per_page: 1});
+            if (data.status === "identical" || data.status === "ahead") {
+                return true;
+            }
+            this.log.warn(`Direct push hooks in ${owner}/${repo} were loaded at ${cached}, which is not at or before ${before} (${data.status}); dropping them`);
+        } catch (error) {
+            this.log.warn(`Compare ${cached}...${before} failed for ${owner}/${repo}, dropping direct push hooks loaded at ${cached}: ${error}`);
+        }
+        return false;
+    }
+
     /** True when the commit is the merge commit of a merged PR into the branch. Fails closed (true) on API errors. */
     async isPullRequestMerge(octokit: InstanceType<typeof ProbotOctokit>, owner: string, repo: string, sha: string, branch: string): Promise<boolean> {
         try {

@@ -177,6 +177,11 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
         }
         const repo = payload.repository.name;
         const after = payload.after;
+        snapshot = await directPush.dropNewerThanBefore(context.octokit, owner, repo, snapshot, payload.before, after);
+        if (snapshot.size === 0) {
+            app.log.info(`No direct push hooks of ${branch} in ${repoFullName} were loaded at or before ${payload.before}. No direct push hooks will be triggered`);
+            return;
+        }
         if (await directPush.isPullRequestMerge(context.octokit, owner, repo, after, branch)) {
             app.log.info(`Push ${after} to ${branch} in ${repoFullName} is a pull request merge. No direct push hooks will be triggered`);
             return;

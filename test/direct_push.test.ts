@@ -248,3 +248,90 @@ describe("collectChanges", () => {
         expect(res.messages).toEqual(["msg 1", "msg 2"]);
     });
 });
+
+describe("dropNewerThanBefore", () => {
+    const dp = new DirectPush(log);
+    const BEFORE = "b".repeat(40);
+    const AFTER = "a".repeat(40);
+    const CACHED = "c".repeat(40);
+    const octo = (compare: any) => ({rest: {repos: {compareCommitsWithBasehead: compare}}}) as any;
+    const candidates = (...hooks: GhaHook[]) => {
+        const m = new Map<string, GhaHook[]>();
+        for (const h of hooks) {
+            m.set(h.pipeline_unique_prefix, [...(m.get(h.pipeline_unique_prefix) ?? []), h]);
+        }
+        return m;
+    };
+
+    it("drops candidates cached at after without an API call", async () => {
+        const compare = vi.fn();
+        const res = await dp.dropNewerThanBefore(octo(compare), "org", "example-app", candidates(hook({branch_head_sha: AFTER})), BEFORE, AFTER);
+        expect(res.size).toBe(0);
+        expect(compare).not.toHaveBeenCalled();
+        expect(logMock.warn).toHaveBeenCalled();
+    });
+
+    it("keeps candidates when cached sha is identical to before", async () => {
+        const compare = vi.fn().mockResolvedValue({data: {status: "identical"}});
+        const h = hook({branch_head_sha: CACHED});
+        const res = await dp.dropNewerThanBefore(octo(compare), "org", "example-app", candidates(h), BEFORE, AFTER);
+        expect([...res.get("p1")!]).toEqual([h]);
+        expect(compare).toHaveBeenCalledWith({owner: "org", repo: "example-app", basehead: `${CACHED}...${BEFORE}`, per_page: 1});
+    });
+
+    it("keeps candidates when before is ahead of the cached sha", async () => {
+        const compare = vi.fn().mockResolvedValue({data: {status: "ahead"}});
+        const res = await dp.dropNewerThanBefore(octo(compare), "org", "example-app", candidates(hook({branch_head_sha: CACHED})), BEFORE, AFTER);
+        expect(res.get("p1")).toHaveLength(1);
+    });
+
+    it("drops candidates when before is behind the cached sha", async () => {
+        const compare = vi.fn().mockResolvedValue({data: {status: "behind"}});
+        const res = await dp.dropNewerThanBefore(octo(compare), "org", "example-app", candidates(hook({branch_head_sha: CACHED})), BEFORE, AFTER);
+        expect(res.size).toBe(0);
+        expect(logMock.warn).toHaveBeenCalled();
+    });
+
+    it("drops candidates when before and the cached sha diverged", async () => {
+        const compare = vi.fn().mockResolvedValue({data: {status: "diverged"}});
+        const res = await dp.dropNewerThanBefore(octo(compare), "org", "example-app", candidates(hook({branch_head_sha: CACHED})), BEFORE, AFTER);
+        expect(res.size).toBe(0);
+        expect(logMock.warn).toHaveBeenCalled();
+    });
+
+    it("drops candidates when the compare call fails (fail closed)", async () => {
+        const compare = vi.fn().mockRejectedValue(new Error("boom"));
+        const res = await dp.dropNewerThanBefore(octo(compare), "org", "example-app", candidates(hook({branch_head_sha: CACHED})), BEFORE, AFTER);
+        expect(res.size).toBe(0);
+        expect(logMock.warn).toHaveBeenCalled();
+    });
+
+    it("accepts legacy rows without branch_head_sha with a warning", async () => {
+        const compare = vi.fn();
+        const res = await dp.dropNewerThanBefore(octo(compare), "org", "example-app", candidates(hook({branch_head_sha: undefined})), BEFORE, AFTER);
+        expect(res.get("p1")).toHaveLength(1);
+        expect(compare).not.toHaveBeenCalled();
+        expect(logMock.warn).toHaveBeenCalled();
+    });
+
+    it("drops every candidate when before is all zeros", async () => {
+        const compare = vi.fn();
+        const res = await dp.dropNewerThanBefore(octo(compare), "org", "example-app",
+            candidates(hook({branch_head_sha: CACHED}), hook({pipeline_unique_prefix: "p2", branch_head_sha: undefined})), ZEROS, AFTER);
+        expect(res.size).toBe(0);
+        expect(compare).not.toHaveBeenCalled();
+    });
+
+    it("compares each distinct cached sha once and drops only its candidates", async () => {
+        const other = "d".repeat(40);
+        const compare = vi.fn().mockImplementation(async ({basehead}: { basehead: string }) =>
+            ({data: {status: basehead.startsWith(CACHED) ? "ahead" : "behind"}}));
+        const keep1 = hook({branch_head_sha: CACHED, file_changes_matcher: "a/**"});
+        const keep2 = hook({branch_head_sha: CACHED, file_changes_matcher: "b/**"});
+        const dropped = hook({pipeline_unique_prefix: "p2", branch_head_sha: other});
+        const res = await dp.dropNewerThanBefore(octo(compare), "org", "example-app", candidates(keep1, keep2, dropped), BEFORE, AFTER);
+        expect(compare).toHaveBeenCalledTimes(2);
+        expect(res.get("p1")).toEqual([keep1, keep2]);
+        expect(res.has("p2")).toBe(false);
+    });
+});
