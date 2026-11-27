@@ -1,7 +1,8 @@
 import {ApplicationFunctionOptions, Context, Probot, ProbotOctokit} from "probot";
-import {GhaLoader} from "./gha_loader.js";
+import {GhaHook, GhaLoader} from "./gha_loader.js";
 import {GhaReply} from "./gha_reply.js";
-import {Hooks} from "./hooks.js";
+import {DispatchContext, Hooks, TriggeredWorkflow} from "./hooks.js";
+import {DirectPush} from "./direct_push.js";
 import {GhaChecks, PRCheckAction, PRCheckName} from "./gha_checks.js";
 import type {components as webhooks} from "@octokit/openapi-webhooks-types";
 import {inspect} from "node:util";
@@ -21,6 +22,8 @@ const TOKENISE_REGEX =
     /\S+="[^"\\]*(?:\\.[^"\\]*)*"|"[^"\\]*(?:\\.[^"\\]*)*"|\S+/g
 
 type ConfigContext = Pick<Context, "config">;
+type PushContext = Context<"push">;
+type HookType = Parameters<GhaChecks["createWorkflowRunCheckErrored"]>[2];
 
 // Webhook payload types (probot >= 14) model PR base repo owner as nullable; GitHub always sends it for PRs.
 type WithBaseRepoOwner<T> = T & { base: { repo: { owner: { login: string } } } };
@@ -58,6 +61,7 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
     const hooks = new Hooks(app.log);
     const checks = new GhaChecks(app.log);
     const reply = new GhaReply(app.log);
+    const directPush = new DirectPush(app.log);
     const configs = new Map<string, any>();
 
     async function getValueFromConfig(context: ConfigContext, repo_full_name: string, key: string, reload: boolean = false): Promise<string> {
@@ -92,6 +96,28 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
             }
             return;
         }
+        const pushRef = context.payload.ref;
+        const pushBranch = pushRef.startsWith("refs/heads/") ? pushRef.slice("refs/heads/".length) : undefined;
+        const pusher = context.payload.sender?.login;
+        // Authorize from the pre-push config: snapshot the direct-push hooks BEFORE the reload below can
+        // apply hook changes made by this very push.
+        let snapshot = new Map<string, GhaHook[]>();
+        const directPushEligible = pushBranch !== undefined && pusher !== undefined && context.payload.commits.length > 0;
+        if (directPushEligible) {
+            try {
+                snapshot = await directPush.findCandidateHooks(repoFullName, pushBranch, pusher);
+            } catch (e) {
+                app.log.error(e, `Failed to load direct push hooks for branch ${pushBranch} in repo ${repoFullName}. No direct push hooks will be triggered`);
+            }
+        }
+        await reloadHooksOnPush(context, repoFullName);
+        if (!directPushEligible || snapshot.size === 0) {
+            return;
+        }
+        await triggerDirectPushHooks(context, repoFullName, pushBranch, pusher, snapshot);
+    });
+
+    async function reloadHooksOnPush(context: PushContext, repoFullName: string) {
         const changedFiles = context.payload.commits.flatMap((commit) => [...(commit.added ?? []), ...(commit.modified ?? []), ...(commit.removed ?? [])]);
         let configFileChanged = false;
         for (const file of changedFiles) {
@@ -136,7 +162,87 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
         } else {
             app.log.info(`No ${ghaHooksFileName} files changed in push`);
         }
-    });
+    }
+
+    async function triggerDirectPushHooks(context: PushContext, repoFullName: string, branch: string, pusher: string, snapshot: Map<string, GhaHook[]>) {
+        const payload = context.payload;
+        const owner = payload.repository.owner?.login;
+        if (!owner) {
+            app.log.warn(`Push payload for ${repoFullName} has no repository owner. No direct push hooks will be triggered`);
+            return;
+        }
+        const repo = payload.repository.name;
+        const after = payload.after;
+        if (await directPush.isPullRequestMerge(context.octokit, owner, repo, after, branch)) {
+            app.log.info(`Push ${after} to ${branch} in ${repoFullName} is a pull request merge. No direct push hooks will be triggered`);
+            return;
+        }
+        const {files, messages} = await directPush.collectChanges(context.octokit, owner, repo, payload);
+        const triggeredHooks = directPush.filter(snapshot, files, messages);
+        if (triggeredHooks.size === 0) {
+            app.log.info(`No direct push hooks matched push ${after} to ${branch} in ${repoFullName}`);
+            return;
+        }
+        const target = {number: null, head: {sha: after}, base: {repo: {name: repo, owner: {login: owner}}}};
+        const pushCheck = await checks.createPRCheck(context.octokit, target, "onBranchMerge", after, "push");
+        if (pushCheck.checkRunId === 0) {
+            app.log.warn(`Failed to create ${PRCheckName.PushStatus} check for push ${after} to ${branch} in repo ${repoFullName}`);
+            return;
+        }
+        const ctx: DispatchContext = {
+            owner,
+            repo,
+            defaultBranch: payload.repository.default_branch,
+            triggerEvent: "push",
+            prNumber: null,
+            branch,
+            headSha: after,
+            mergeCommitSha: after,
+            variables: {
+                PR_HEAD_REF: branch,
+                PR_HEAD_SHA: after,
+                PR_BASE_REF: branch,
+                PR_BASE_SHA: payload.before,
+                PR_MERGE_SHA: after,
+                PR_NUMBER: "",
+                PR_ACTION: "push",
+                PUSH_BEFORE_SHA: payload.before,
+                PUSH_AFTER_SHA: after,
+                PUSH_BRANCH: branch,
+                PUSH_PUSHER: pusher,
+                PUSH_FORCED: String(payload.forced),
+            },
+        };
+        const workflowFileExtension = await getValueFromConfig(context, repoFullName, "workflow_file_extension");
+        const triggeredWorkflows = await hooks.runWorkflowForContext(context.octokit, ctx, triggeredHooks, pushCheck.checkRunId, undefined, workflowFileExtension);
+        await reportTriggeredWorkflows(context.octokit, target, pushCheck, "onBranchMerge", after, triggeredWorkflows,
+            "Already triggered by the pull request merge; see pr-merge.");
+    }
+
+    /** Reports dispatch results on the PR/push check. Deduped entries were dispatched by the other path and are ignored. */
+    async function reportTriggeredWorkflows(octokit: InstanceType<typeof ProbotOctokit>,
+                                            target: Parameters<GhaChecks["updatePRCheckNoPipelinesTriggered"]>[1],
+                                            prCheck: Awaited<ReturnType<GhaChecks["createPRCheck"]>>,
+                                            hookType: HookType,
+                                            mergeCommitSha: string,
+                                            triggeredWorkflows: TriggeredWorkflow[],
+                                            allDedupedSummary: string) {
+        const dispatched = triggeredWorkflows.filter(workflow => !workflow.deduped);
+        for (const workflow of dispatched) {
+            if (workflow.error) {
+                await checks.createWorkflowRunCheckErrored(octokit, target, hookType, mergeCommitSha, workflow);
+            }
+        }
+        if (triggeredWorkflows.length === 0) {
+            await checks.updatePRCheckNoPipelinesTriggered(octokit, target, prCheck);
+        } else if (dispatched.length === 0) {
+            await checks.updatePRCheckNoPipelinesTriggered(octokit, target, prCheck, allDedupedSummary);
+        } else if (dispatched.every(workflow => workflow.error)) {
+            await checks.updatePRCheckForAllErroredPipelines(octokit, target, prCheck, dispatched);
+        } else {
+            await checks.updatePRCheckForTriggeredPipelines(octokit, target, prCheck);
+        }
+    }
 
     app.on("pull_request.labeled", async (context) => {
         app.log.info(`Pull request labeled event received for ${context.payload.pull_request.number} and label ${context.payload.label?.name}`);
@@ -265,19 +371,8 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
             const triggeredHooks = await hooks.filterTriggeredHooks(repo_full_name, hookType, changedFiles, baseBranch, hooksChangedInPR);
             const workflowFileExtension = await getValueFromConfig(context, repo_full_name, "workflow_file_extension");
             const triggeredWorkflows = await hooks.runWorkflow(context.octokit, pr, context.payload.action, triggeredHooks, merge_commit_sha, prCheck.checkRunId, undefined, workflowFileExtension);
-            for (const triggeredWorkflow of triggeredWorkflows) {
-                if (triggeredWorkflow.error) {
-                    await checks.createWorkflowRunCheckErrored(context.octokit, pr, hookType, merge_commit_sha, triggeredWorkflow);
-                }
-            }
-            const allTriggeredHasError = triggeredWorkflows.every(workflow => workflow.error);
-            if (triggeredWorkflows.length === 0) {
-                await checks.updatePRCheckNoPipelinesTriggered(context.octokit, pr, prCheck);
-            } else if (allTriggeredHasError) {
-                await checks.updatePRCheckForAllErroredPipelines(context.octokit, pr, prCheck, triggeredWorkflows);
-            } else {
-                await checks.updatePRCheckForTriggeredPipelines(context.octokit, pr, prCheck);
-            }
+            await reportTriggeredWorkflows(context.octokit, pr, prCheck, hookType, merge_commit_sha, triggeredWorkflows,
+                "Already triggered by a direct push of this commit; see push-status.");
         } else {
             app.log.info("No files changed in PR. No hooks will be triggered");
         }
