@@ -30,6 +30,32 @@ export function resolveFileChangesMatcher(pattern: string, ghaYamlFilePath: stri
     return dir === "." ? pattern.slice(2) : `${dir}/${pattern.slice(2)}`;
 }
 
+export type TriggerEvent = "pull_request" | "push";
+
+/**
+ * Normalizes a raw `directPush` trigger condition. Fails closed: returns null (not opted in)
+ * unless `pusherIsAny` is a non-empty array of non-empty strings and `commitMessageContainsAny`
+ * is absent or a non-empty array of strings of length >= 3.
+ */
+export function normalizeDirectPush(raw: unknown): { pushers: string[], messageMatchers?: string[] } | null {
+    if (typeof raw !== "object" || raw === null) {
+        return null;
+    }
+    const {pusherIsAny, commitMessageContainsAny} = raw as Record<string, unknown>;
+    if (!Array.isArray(pusherIsAny) || pusherIsAny.length === 0
+        || !pusherIsAny.every((p) => typeof p === "string" && p.length > 0)) {
+        return null;
+    }
+    if (commitMessageContainsAny === undefined) {
+        return {pushers: pusherIsAny as string[]};
+    }
+    if (!Array.isArray(commitMessageContainsAny) || commitMessageContainsAny.length === 0
+        || !commitMessageContainsAny.every((m) => typeof m === "string" && m.length >= 3)) {
+        return null;
+    }
+    return {pushers: pusherIsAny as string[], messageMatchers: commitMessageContainsAny as string[]};
+}
+
 export interface GhaHook {
     repo_full_name: string,
     branch: string,
@@ -44,7 +70,9 @@ export interface GhaHook {
     pipeline_ref: string | undefined,
     pipeline_params: any,
     shared_params: any,
-    slash_command: string | undefined
+    slash_command: string | undefined,
+    direct_push_pushers?: string[],
+    direct_push_message_matchers?: string[]
 }
 
 const ajv = new Ajv({allErrors: true});
@@ -421,6 +449,11 @@ export class GhaLoader {
         }
         if (ghaFileYaml.onBranchMerge !== undefined) {
             for (const onBranchMerge of ghaFileYaml.onBranchMerge) {
+                const rawDirectPush = onBranchMerge.triggerConditions.directPush;
+                const directPush = normalizeDirectPush(rawDirectPush);
+                if (rawDirectPush !== undefined && directPush === null) {
+                    this.log.warn(`Ignoring invalid directPush on hook ${onBranchMerge.name} in ${ghaYamlFilePath}`);
+                }
                 for (const fileChangesMatch of onBranchMerge.triggerConditions.fileChangesMatchAny) {
                     for (const destinationBranchMatch of onBranchMerge.triggerConditions.destinationBranchMatchesAny) {
                         const hook = {
@@ -437,7 +470,11 @@ export class GhaLoader {
                             pipeline_ref: onBranchMerge.pipelineRef.ref,
                             pipeline_params: onBranchMerge.pipelineRunValues.params,
                             shared_params: ghaFileYaml.sharedParams,
-                            slash_command: undefined
+                            slash_command: undefined,
+                            ...(directPush ? {
+                                direct_push_pushers: directPush.pushers,
+                                ...(directPush.messageMatchers ? {direct_push_message_matchers: directPush.messageMatchers} : {})
+                            } : {})
                         }
                         hooks.push(hook);
                     }

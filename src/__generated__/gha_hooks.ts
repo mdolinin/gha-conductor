@@ -14,6 +14,8 @@ interface GhaHooks {
   branch: string
   branch_head_sha: (string) | null
   destination_branch_matcher: (string) | null
+  direct_push_message_matchers: (string[]) | null
+  direct_push_pushers: (string[]) | null
   file_changes_matcher: string
   hook: HookType
   hook_name: string
@@ -36,6 +38,8 @@ interface GhaHooks_InsertParameters {
   branch: string
   branch_head_sha?: (string) | null
   destination_branch_matcher?: (string) | null
+  direct_push_message_matchers?: (string[]) | null
+  direct_push_pushers?: (string[]) | null
   file_changes_matcher: string
   hook: HookType
   hook_name: string

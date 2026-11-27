@@ -1,5 +1,5 @@
 import {vi, describe, beforeEach, afterEach, expect, it} from "vitest";
-import {GhaLoader, resolveFileChangesMatcher} from "../src/gha_loader.js";
+import {GhaLoader, normalizeDirectPush, resolveFileChangesMatcher} from "../src/gha_loader.js";
 import {Logger} from "probot";
 import * as fs from "fs";
 
@@ -1121,5 +1121,77 @@ ${directPushBlock}`;
           - release-bot
 `));
         expect(annotations.length).toBeGreaterThanOrEqual(1);
+    });
+});
+
+describe('normalizeDirectPush', () => {
+    it('fails closed on malformed input', () => {
+        expect(normalizeDirectPush({pusherIsAny: "release-bot"})).toBeNull();
+        expect(normalizeDirectPush({pusherIsAny: []})).toBeNull();
+        expect(normalizeDirectPush({pusherIsAny: [""]})).toBeNull();
+        expect(normalizeDirectPush({pusherIsAny: ["a"], commitMessageContainsAny: ["ab"]})).toBeNull();
+        expect(normalizeDirectPush({pusherIsAny: ["a"], commitMessageContainsAny: []})).toBeNull();
+        expect(normalizeDirectPush(undefined)).toBeNull();
+    });
+
+    it('normalizes valid input', () => {
+        expect(normalizeDirectPush({
+            pusherIsAny: ["release-bot"],
+            commitMessageContainsAny: ["promote example-app"]
+        })).toEqual({pushers: ["release-bot"], messageMatchers: ["promote example-app"]});
+        expect(normalizeDirectPush({pusherIsAny: ["release-bot"]})).toEqual({pushers: ["release-bot"]});
+    });
+});
+
+describe('getGhaHooks directPush', () => {
+    const warn = vi.fn();
+    const loader = new GhaLoader({info: vi.fn(), error: vi.fn(), warn, debug: vi.fn()} as unknown as Logger);
+    const build = (extra: object, hook = "onBranchMerge") => ({
+        moduleName: "example-c",
+        teamNamespace: "domain-b",
+        [hook]: [{
+            name: "release",
+            pipelineRef: {name: "common-job", ref: "main"},
+            pipelineRunValues: {params: {COMMAND: "make release"}},
+            triggerConditions: {
+                ...(hook === "onBranchMerge" ? {destinationBranchMatchesAny: ["main"]} : {}),
+                fileChangesMatchAny: ["a/**", "b/**"],
+                ...extra
+            }
+        }]
+    });
+    const flatten = (yaml: object) =>
+        // @ts-ignore private
+        loader.getGhaHooks(yaml, ".gha.yaml", "org/repo", "main", "sha") as any[];
+
+    it('copies directPush onto every flattened onBranchMerge row', () => {
+        const hooks = flatten(build({directPush: {pusherIsAny: ["release-bot"], commitMessageContainsAny: ["promote example-app"]}}));
+        expect(hooks).toHaveLength(2);
+        for (const h of hooks) {
+            expect(h.direct_push_pushers).toEqual(["release-bot"]);
+            expect(h.direct_push_message_matchers).toEqual(["promote example-app"]);
+        }
+    });
+
+    it('omits the fields when not opted in', () => {
+        const hooks = flatten(build({}));
+        for (const h of hooks) {
+            expect(h).not.toHaveProperty("direct_push_pushers");
+            expect(h).not.toHaveProperty("direct_push_message_matchers");
+        }
+    });
+
+    it('warns and omits the fields when directPush is malformed', () => {
+        warn.mockClear();
+        const hooks = flatten(build({directPush: {pusherIsAny: []}}));
+        expect(hooks).toHaveLength(2);
+        expect(hooks[0]).not.toHaveProperty("direct_push_pushers");
+        expect(warn).toHaveBeenCalled();
+    });
+
+    it('directPush under onPullRequest is ignored', () => {
+        const hooks = flatten(build({directPush: {pusherIsAny: ["release-bot"]}}, "onPullRequest"));
+        expect(hooks).toHaveLength(2);
+        for (const h of hooks) expect(h).not.toHaveProperty("direct_push_pushers");
     });
 });

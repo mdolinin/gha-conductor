@@ -24,9 +24,10 @@ interface GhaWorkflowRuns {
   pipeline_run_name: string
   pr_check_id: (number) | null
   pr_conclusion: (string) | null
-  pr_number: number
+  pr_number: (number) | null
   repo_full_name: (string) | null
   status: (string) | null
+  trigger_event: string
   workflow_job_id: (number) | null
   workflow_run_id: (number) | null
   workflow_run_inputs: (any) | null
@@ -48,9 +49,13 @@ interface GhaWorkflowRuns_InsertParameters {
   pipeline_run_name: string
   pr_check_id?: (number) | null
   pr_conclusion?: (string) | null
-  pr_number: number
+  pr_number?: (number) | null
   repo_full_name?: (string) | null
   status?: (string) | null
+  /**
+   * @default 'pull_request'::text
+   */
+  trigger_event?: string
   workflow_job_id?: (number) | null
   workflow_run_id?: (number) | null
   workflow_run_inputs?: (any) | null
