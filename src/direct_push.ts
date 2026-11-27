@@ -159,6 +159,22 @@ export class DirectPush {
         return {files: [...files], messages};
     }
 
+    /** True when the hooks file of any candidate is among the changed files. */
+    touchesHookFiles(candidates: Map<string, GhaHook[]>, files: string[]): boolean {
+        const changed = new Set(files);
+        for (const hooks of candidates.values()) {
+            if (hooks.some(hook => hook.path_to_gha_yaml !== undefined && changed.has(hook.path_to_gha_yaml))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Waits between PR lookups; a method so tests can stub it. */
+    sleep(ms: number): Promise<void> {
+        return new Promise(resolve => setTimeout(resolve, ms));
+    }
+
     /** File matching, then drops hooks that require a commit message marker no message contains. */
     filter(candidates: Map<string, GhaHook[]>, files: string[], messages: string[]): Set<GhaHook> {
         const matched = matchHooksByFiles(candidates, files, this.log);

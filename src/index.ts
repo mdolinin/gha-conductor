@@ -17,6 +17,9 @@ type WorkflowJobQueuedEvent = webhooks["schemas"]["webhook-workflow-job-queued"]
 const APP_CONFIG_FILE = process.env.APP_CONFIG_FILE || "gha-conductor-config.yaml";
 const DEFAULT_GHA_HOOKS_FILE_NAME = process.env.DEFAULT_GHA_HOOKS_FILE_NAME || ".gha.yaml";
 const DEFAULT_WORKFLOW_FILE_EXTENSION = process.env.DEFAULT_WORKFLOW_FILE_EXTENSION || ".yaml";
+// extra commit -> PR lookups when a push changes a candidate hooks file (the lookup lags right after a merge)
+const PR_LOOKUP_RETRIES = 3;
+const PR_LOOKUP_RETRY_DELAY_MS = 3000;
 
 const TOKENISE_REGEX =
     /\S+="[^"\\]*(?:\\.[^"\\]*)*"|"[^"\\]*(?:\\.[^"\\]*)*"|\S+/g
@@ -182,11 +185,22 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
             app.log.info(`No direct push hooks of ${branch} in ${repoFullName} were loaded at or before ${payload.before}. No direct push hooks will be triggered`);
             return;
         }
-        if (await directPush.isPullRequestMerge(context.octokit, owner, repo, after, branch)) {
+        // changes are collected before the PR lookup: whether a candidate's hooks file changed decides the retries
+        const {files, messages} = await directPush.collectChanges(context.octokit, owner, repo, payload);
+        let prMerge = await directPush.isPullRequestMerge(context.octokit, owner, repo, after, branch);
+        if (!prMerge && directPush.touchesHookFiles(snapshot, files)) {
+            // A self-merged PR that changes a hooks file must not be dispatched here with the old params (dedupe
+            // would then block the PR path). The commit -> PR lookup lags right after a merge, so look again.
+            for (let attempt = 1; attempt <= PR_LOOKUP_RETRIES && !prMerge; attempt++) {
+                app.log.info(`Push ${after} to ${branch} in ${repoFullName} changes a direct push hooks file; re-checking for a pull request merge (${attempt}/${PR_LOOKUP_RETRIES})`);
+                await directPush.sleep(PR_LOOKUP_RETRY_DELAY_MS);
+                prMerge = await directPush.isPullRequestMerge(context.octokit, owner, repo, after, branch);
+            }
+        }
+        if (prMerge) {
             app.log.info(`Push ${after} to ${branch} in ${repoFullName} is a pull request merge. No direct push hooks will be triggered`);
             return;
         }
-        const {files, messages} = await directPush.collectChanges(context.octokit, owner, repo, payload);
         const triggeredHooks = directPush.filter(snapshot, files, messages);
         if (triggeredHooks.size === 0) {
             app.log.info(`No direct push hooks matched push ${after} to ${branch} in ${repoFullName}`);

@@ -335,3 +335,30 @@ describe("dropNewerThanBefore", () => {
         expect(res.has("p2")).toBe(false);
     });
 });
+
+describe("sleep", () => {
+    it("waits the given milliseconds", async () => {
+        vi.useFakeTimers();
+        try {
+            let done = false;
+            const p = new DirectPush(log).sleep(3000).then(() => { done = true; });
+            await vi.advanceTimersByTimeAsync(2999);
+            expect(done).toBe(false);
+            await vi.advanceTimersByTimeAsync(1);
+            await p;
+            expect(done).toBe(true);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+});
+
+describe("touchesHookFiles", () => {
+    const dp = new DirectPush(log);
+    it("is true only when a candidate's hooks file is among the changed files", () => {
+        const c = new Map([["p1", [hook({path_to_gha_yaml: "apps/x/.gha.yaml"})]]]);
+        expect(dp.touchesHookFiles(c, ["apps/x/src/a.ts", "apps/x/.gha.yaml"])).toBe(true);
+        expect(dp.touchesHookFiles(c, ["apps/x/src/a.ts", "apps/y/.gha.yaml"])).toBe(false);
+        expect(dp.touchesHookFiles(new Map([["p1", [hook()]]]), ["apps/x/.gha.yaml"])).toBe(false);
+    });
+});

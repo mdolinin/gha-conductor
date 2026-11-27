@@ -54,6 +54,7 @@ const findCandidateHooksMock = vi.spyOn(DirectPush.prototype, "findCandidateHook
 const isPullRequestMergeMock = vi.spyOn(DirectPush.prototype, "isPullRequestMerge");
 const collectChangesMock = vi.spyOn(DirectPush.prototype, "collectChanges");
 const filterMock = vi.spyOn(DirectPush.prototype, "filter");
+const sleepMock = vi.spyOn(DirectPush.prototype, "sleep");
 const filterTriggeredHooksMock = vi.spyOn(Hooks.prototype, "filterTriggeredHooks");
 const runWorkflowMock = vi.spyOn(Hooks.prototype, "runWorkflow");
 const runWorkflowForContextMock = vi.spyOn(Hooks.prototype, "runWorkflowForContext");
@@ -78,6 +79,7 @@ function setDefaults() {
     loadGhaHooksMock.mockResolvedValue({hooks: [], hookFilesModified: new Set([])});
     findCandidateHooksMock.mockResolvedValue(new Map());
     isPullRequestMergeMock.mockResolvedValue(false);
+    sleepMock.mockResolvedValue();
     collectChangesMock.mockResolvedValue({
         files: ["apps/example-app/deploy/values.yaml"],
         messages: ["chore(example-app): bump image tag"],
@@ -223,7 +225,7 @@ describe("direct push triggers", () => {
         nockPush();
         await probot.receive({name: "push", payload: pushDirectPayload});
         expect(isPullRequestMergeMock).toHaveBeenCalledTimes(1);
-        expect(collectChangesMock).not.toHaveBeenCalled();
+        expect(filterMock).not.toHaveBeenCalled();
         expect(createPRCheckMock).not.toHaveBeenCalled();
         expect(runWorkflowForContextMock).not.toHaveBeenCalled();
     }, timeout);
@@ -249,6 +251,55 @@ describe("direct push triggers", () => {
         await probot.receive({name: "push", payload});
         expect(createPRCheckMock).not.toHaveBeenCalled();
         expect(runWorkflowForContextMock).not.toHaveBeenCalled();
+    }, timeout);
+
+    it("retries PR lookup when a candidate hooks file changed", async () => {
+        findCandidateHooksMock.mockResolvedValue(snapshotOf(directHook()));
+        isPullRequestMergeMock.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+        collectChangesMock.mockResolvedValue({
+            files: ["apps/example-app/deploy/values.yaml", "apps/example-app/.gha.yaml"],
+            messages: ["chore(example-app): update hooks"],
+        });
+        nockPush();
+        await probot.receive({name: "push", payload: pushDirectPayload});
+        expect(isPullRequestMergeMock).toHaveBeenCalledTimes(2);
+        expect(sleepMock).toHaveBeenCalledTimes(1);
+        expect(sleepMock).toHaveBeenCalledWith(3000);
+        expect(sleepMock.mock.invocationCallOrder[0]).toBeLessThan(isPullRequestMergeMock.mock.invocationCallOrder[1]);
+        expect(filterMock).not.toHaveBeenCalled();
+        expect(createPRCheckMock).not.toHaveBeenCalled();
+        expect(runWorkflowForContextMock).not.toHaveBeenCalled();
+    }, timeout);
+
+    it("dispatches after all PR lookup retries miss for a genuine direct push of a hooks file", async () => {
+        const hook = directHook();
+        findCandidateHooksMock.mockResolvedValue(snapshotOf(hook));
+        collectChangesMock.mockResolvedValue({
+            files: ["apps/example-app/deploy/values.yaml", "apps/example-app/.gha.yaml"],
+            messages: ["chore(example-app): update hooks"],
+        });
+        nockPush();
+        await probot.receive({name: "push", payload: pushDirectPayload});
+        expect(isPullRequestMergeMock).toHaveBeenCalledTimes(4);
+        expect(sleepMock).toHaveBeenCalledTimes(3);
+        expect(runWorkflowForContextMock).toHaveBeenCalledTimes(1);
+        expect([...(runWorkflowForContextMock.mock.calls[0][2] as Set<GhaHook>)]).toStrictEqual([hook]);
+    }, timeout);
+
+    it("no retry when no hooks file changed", async () => {
+        findCandidateHooksMock.mockResolvedValue(snapshotOf(directHook()));
+        nockPush();
+        await probot.receive({name: "push", payload: pushDirectPayload});
+        expect(isPullRequestMergeMock).toHaveBeenCalledTimes(1);
+        expect(sleepMock).not.toHaveBeenCalled();
+        expect(runWorkflowForContextMock).toHaveBeenCalledTimes(1);
+    }, timeout);
+
+    it("collects changes before the PR lookup", async () => {
+        findCandidateHooksMock.mockResolvedValue(snapshotOf(directHook()));
+        nockPush();
+        await probot.receive({name: "push", payload: pushDirectPayload});
+        expect(collectChangesMock.mock.invocationCallOrder[0]).toBeLessThan(isPullRequestMergeMock.mock.invocationCallOrder[0]);
     }, timeout);
 
     it("no matching files after filter creates no check", async () => {
