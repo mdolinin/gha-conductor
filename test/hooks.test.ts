@@ -3,6 +3,7 @@ import {Hooks} from "../src/hooks.js";
 import {HookType} from "../src/__generated__/_enums.js";
 import {GhaHook} from "../src/gha_loader.js";
 import {Logger} from "probot";
+import {gha_workflow_runs} from "../src/db/database.js";
 
 const insertMock = vi.fn().mockImplementation((record) => [{id: 42, ...record}]);
 const updateMock = vi.fn();
@@ -32,8 +33,8 @@ const findMock = vi.fn().mockImplementation(() => {
     }
 });
 
-const existingRunFirstMock = vi.fn().mockResolvedValue(undefined);
-const runsFindMock = vi.fn().mockImplementation(() => ({orderByDesc: () => ({first: existingRunFirstMock})}));
+const existingRunsMock = vi.fn().mockResolvedValue([]);
+const runsFindMock = vi.fn().mockImplementation(() => ({orderByDesc: () => ({all: existingRunsMock})}));
 const txQueryMock = vi.fn().mockResolvedValue([]);
 const txMock = {query: txQueryMock};
 const dbTxMock = vi.fn().mockImplementation(async (fn) => fn(txMock));
@@ -951,7 +952,7 @@ describe('gha hooks', () => {
             };
 
             it('first claim inserts', async () => {
-                existingRunFirstMock.mockResolvedValueOnce(undefined);
+                existingRunsMock.mockResolvedValueOnce([]);
                 const claimed = await hooks.claimRun(runInsert, "main");
                 expect(claimed).toEqual(expect.objectContaining({id: 42}));
                 expect(insertMock).toHaveBeenCalledWith(runInsert);
@@ -962,17 +963,44 @@ describe('gha hooks', () => {
                     hook: "onBranchMerge"
                 });
                 expect(txQueryMock).toHaveBeenCalledTimes(1);
+                // find and insert both go through the tx
+                expect(gha_workflow_runs).toHaveBeenCalledTimes(2);
+                expect(gha_workflow_runs).toHaveBeenNthCalledWith(1, txMock);
+                expect(gha_workflow_runs).toHaveBeenNthCalledWith(2, txMock);
+                // lock keys
+                const lockQuery = txQueryMock.mock.calls[0][0];
+                const values: unknown[] = [];
+                lockQuery.format({
+                    escapeIdentifier: (n: string) => n,
+                    formatValue: (v: unknown) => {
+                        values.push(v);
+                        return {placeholder: "?", value: v};
+                    }
+                });
+                expect(values).toEqual(["owner_login/repo_name", "dispatch:main"]);
+            });
+
+            it('failed earlier dispatch does not block retry', async () => {
+                existingRunsMock.mockResolvedValueOnce([{id: 7, status: "completed", conclusion: "failure", workflow_run_id: null}]);
+                const claimed = await hooks.claimRun(runInsert, "main");
+                expect(claimed).toEqual(expect.objectContaining({id: 42}));
+                expect(insertMock).toHaveBeenCalledWith(runInsert);
+            });
+
+            it('failed run that was bound to a workflow run still blocks', async () => {
+                existingRunsMock.mockResolvedValueOnce([{id: 7, status: "completed", conclusion: "failure", workflow_run_id: 99}]);
+                expect(await hooks.claimRun(runInsert, "main")).toBeNull();
             });
 
             it('second claim for same prefix and merge sha returns null', async () => {
-                existingRunFirstMock.mockResolvedValueOnce({id: 7});
+                existingRunsMock.mockResolvedValueOnce([{id: 7, status: null, conclusion: null, workflow_run_id: null}]);
                 const claimed = await hooks.claimRun(runInsert, "main");
                 expect(claimed).toBeNull();
                 expect(insertMock).not.toHaveBeenCalled();
             });
 
             it('deduped hook is not dispatched and is reported deduped', async () => {
-                existingRunFirstMock.mockResolvedValueOnce({id: 7});
+                existingRunsMock.mockResolvedValueOnce([{id: 7, status: null, conclusion: null, workflow_run_id: null}]);
                 const dispatch = vi.fn().mockResolvedValue({status: 204});
                 const triggered = await hooks.runWorkflowForContext(
                     // @ts-ignore

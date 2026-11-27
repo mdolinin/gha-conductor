@@ -506,12 +506,15 @@ export class Hooks {
      */
     async claimRun(run: ReturnType<Hooks["buildRunRecord"]>, branch: string): Promise<{ id: number } | null> {
         return withAdvisoryLock(run.repo_full_name, `dispatch:${branch}`, async (tx) => {
-            const existing = await gha_workflow_runs(tx).find({
+            const candidates = await gha_workflow_runs(tx).find({
                 repo_full_name: run.repo_full_name,
                 name: run.name,
                 merge_commit_sha: run.merge_commit_sha,
                 hook: "onBranchMerge"
-            }).orderByDesc("id").first();
+            }).orderByDesc("id").all();
+            // a row marked failed with no bound run comes from a failed dispatch and can never be re-run,
+            // so it must not block a retry. Unbound rows with no status (204 dispatch) still count.
+            const existing = candidates.find(r => !(r.status === "completed" && r.conclusion === "failure" && r.workflow_run_id == null));
             if (existing) {
                 return null;
             }
