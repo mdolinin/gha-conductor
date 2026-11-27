@@ -3,6 +3,7 @@ import {Logger, ProbotOctokit} from "probot";
 import type {RestEndpointMethodTypes} from "@octokit/plugin-rest-endpoint-methods";
 import {HookType} from "./__generated__/_enums.js";
 import db, {gha_hooks, gha_workflow_runs} from "./db/database.js";
+import {withAdvisoryLock} from "./db/locks.js";
 import {GhaHook, TriggerEvent} from "./gha_loader.js";
 import {GhaHooks} from "./__generated__/index.js";
 import {load} from "js-yaml";
@@ -227,6 +228,7 @@ export class Hooks {
         const prNumber = ctx.prNumber;
         const headSha = ctx.headSha;
         const merge_commit_sha = ctx.mergeCommitSha;
+        const triggerLabel = prNumber !== null ? `PR#${prNumber}` : `push ${headSha}`;
         const triggeredPipelines: TriggeredWorkflow[] = [];
         for (const hook of triggeredHooks) {
             const owner = ctx.owner;
@@ -407,14 +409,33 @@ export class Hooks {
             // Insert the record BEFORE dispatching: the workflow_job.queued webhook can be handled before the
             // dispatch call returns, and it must find this (still unbound) record rather than an older one
             // with the same pipeline_run_name.
-            const workflowRun = await this.createNewRun(pipelineUniquePrefix, headSha, merge_commit_sha, pipeline_name, inputs, prNumber, prCheckId, hook.hook, repoFullName, false, ctx.triggerEvent);
+            let workflowRun: { id: number };
+            if (hook.hook === "onBranchMerge") {
+                // a direct push and the PR merge for the same commit can both get here: claim the run atomically
+                let claimed: { id: number } | null;
+                try {
+                    claimed = await this.claimRun(this.buildRunRecord(pipelineUniquePrefix, headSha, merge_commit_sha, pipeline_name, inputs, prNumber, prCheckId, hook.hook, repoFullName, false, ctx.triggerEvent), ctx.branch);
+                } catch (e) {
+                    this.log.error(e, `Failed to record workflow run ${pipelineUniquePrefix} for ${triggerLabel}`);
+                    triggeredPipelines.push({name: pipeline_name, inputs: inputs, error: `Failed to record workflow run: ${e}`});
+                    continue;
+                }
+                if (!claimed) {
+                    this.log.info(`Workflow ${pipelineUniquePrefix} already ran for merge commit ${merge_commit_sha}, skipping (${triggerLabel})`);
+                    triggeredPipelines.push({name: pipeline_name, inputs: inputs, deduped: true});
+                    continue;
+                }
+                workflowRun = claimed;
+            } else {
+                workflowRun = await this.createNewRun(pipelineUniquePrefix, headSha, merge_commit_sha, pipeline_name, inputs, prNumber, prCheckId, hook.hook, repoFullName, false, ctx.triggerEvent);
+            }
             try {
                 const resp = await octokit.rest.actions.createWorkflowDispatch(workflowDispatch);
-                this.log.info(`Workflow ${pipelineUniquePrefix} triggered successfully for PR#${prNumber}`);
+                this.log.info(`Workflow ${pipelineUniquePrefix} triggered successfully for ${triggerLabel}`);
                 await this.bindRunDetails(workflowRun.id, resp, pipelineUniquePrefix);
                 triggeredPipelines.push({name: pipeline_name, inputs: inputs});
             } catch (e) {
-                this.log.error(e, "Failed to trigger workflow " + pipelineUniquePrefix + " for PR#" + prNumber);
+                this.log.error(e, "Failed to trigger workflow " + pipelineUniquePrefix + " for " + triggerLabel);
                 await gha_workflow_runs(db).update({id: workflowRun.id}, {status: "completed", conclusion: "failure"});
                 triggeredPipelines.push({
                     name: pipeline_name,
@@ -438,6 +459,23 @@ export class Hooks {
                        withError: boolean = false,
                        triggerEvent: TriggerEvent = "pull_request"
     ) {
+        const workflowRun = this.buildRunRecord(workflowRunName, headSha, mergeCommitSha, pipelineRunName, workflowRunInputs, prNumber, prCheckId, hookType, repoFullName, withError, triggerEvent);
+        const [inserted] = await gha_workflow_runs(db).insert(workflowRun);
+        return inserted;
+    }
+
+    private buildRunRecord(workflowRunName: string,
+                           headSha: string,
+                           mergeCommitSha: string,
+                           pipelineRunName: string,
+                           workflowRunInputs: Record<string, string>,
+                           prNumber: number | null,
+                           prCheckId: number,
+                           hookType: "onBranchMerge" | "onPullRequest" | "onPullRequestClose" | "onSlashCommand",
+                           repoFullName: string,
+                           withError: boolean,
+                           triggerEvent: TriggerEvent
+    ) {
         let workflowRun = {
             name: workflowRunName,
             head_sha: headSha,
@@ -456,8 +494,30 @@ export class Hooks {
                 conclusion: "failure"
             });
         }
-        const [inserted] = await gha_workflow_runs(db).insert(workflowRun);
-        return inserted;
+        return workflowRun;
+    }
+
+    /**
+     * Records an onBranchMerge run unless one already exists for the same repo, hook prefix and merge commit sha.
+     * A direct push and the merge of a PR for the same commit can both reach dispatch; the advisory lock makes the
+     * check-then-insert atomic. The lock key ("dispatch:" + branch) is distinct from the hooks-cache key, so a git
+     * clone holding the cache lock never blocks dispatch. Returns null when the run was already claimed. Throws on
+     * lock/DB errors; callers must not dispatch without a recorded row.
+     */
+    async claimRun(run: ReturnType<Hooks["buildRunRecord"]>, branch: string): Promise<{ id: number } | null> {
+        return withAdvisoryLock(run.repo_full_name, `dispatch:${branch}`, async (tx) => {
+            const existing = await gha_workflow_runs(tx).find({
+                repo_full_name: run.repo_full_name,
+                name: run.name,
+                merge_commit_sha: run.merge_commit_sha,
+                hook: "onBranchMerge"
+            }).orderByDesc("id").first();
+            if (existing) {
+                return null;
+            }
+            const [inserted] = await gha_workflow_runs(tx).insert(run);
+            return inserted;
+        });
     }
 
     /**

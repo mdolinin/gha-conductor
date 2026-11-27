@@ -32,11 +32,18 @@ const findMock = vi.fn().mockImplementation(() => {
     }
 });
 
+const existingRunFirstMock = vi.fn().mockResolvedValue(undefined);
+const runsFindMock = vi.fn().mockImplementation(() => ({orderByDesc: () => ({first: existingRunFirstMock})}));
+const txQueryMock = vi.fn().mockResolvedValue([]);
+const txMock = {query: txQueryMock};
+const dbTxMock = vi.fn().mockImplementation(async (fn) => fn(txMock));
+
 vi.mock('../src/db/database', async (importOriginal) => {
     const mod = await importOriginal();
     return {
         // @ts-ignore
         ...mod,
+        default: {tx: (fn: any) => dbTxMock(fn), query: vi.fn()},
         gha_hooks: vi.fn(() => {
             return {
                 find: findMock,
@@ -46,6 +53,7 @@ vi.mock('../src/db/database', async (importOriginal) => {
             return {
                 insert: insertMock,
                 update: updateMock,
+                find: runsFindMock,
             };
         }),
     }
@@ -928,6 +936,80 @@ describe('gha hooks', () => {
             await hooks.runWorkflowForContext(makeOctokit(dispatch), pushCtx, new Set<GhaHook>([hook]), 1);
             const vars = JSON.parse(dispatch.mock.calls[0][0].inputs.SERIALIZED_VARIABLES);
             expect(vars.CONCURRENCY_KEY).toBe("custom");
+        });
+        describe('claimRun dedupe', () => {
+            const runInsert = {
+                name: "namespace1-module1-hook1",
+                head_sha: "after_sha",
+                merge_commit_sha: "after_sha",
+                pipeline_run_name: "namespace1-module1-hook1-after_sha",
+                workflow_run_inputs: {},
+                pr_number: null,
+                pr_check_id: 1,
+                hook: "onBranchMerge" as const,
+                repo_full_name: "owner_login/repo_name",
+            };
+
+            it('first claim inserts', async () => {
+                existingRunFirstMock.mockResolvedValueOnce(undefined);
+                const claimed = await hooks.claimRun(runInsert, "main");
+                expect(claimed).toEqual(expect.objectContaining({id: 42}));
+                expect(insertMock).toHaveBeenCalledWith(runInsert);
+                expect(runsFindMock).toHaveBeenCalledWith({
+                    repo_full_name: "owner_login/repo_name",
+                    name: "namespace1-module1-hook1",
+                    merge_commit_sha: "after_sha",
+                    hook: "onBranchMerge"
+                });
+                expect(txQueryMock).toHaveBeenCalledTimes(1);
+            });
+
+            it('second claim for same prefix and merge sha returns null', async () => {
+                existingRunFirstMock.mockResolvedValueOnce({id: 7});
+                const claimed = await hooks.claimRun(runInsert, "main");
+                expect(claimed).toBeNull();
+                expect(insertMock).not.toHaveBeenCalled();
+            });
+
+            it('deduped hook is not dispatched and is reported deduped', async () => {
+                existingRunFirstMock.mockResolvedValueOnce({id: 7});
+                const dispatch = vi.fn().mockResolvedValue({status: 204});
+                const triggered = await hooks.runWorkflowForContext(
+                    // @ts-ignore
+                    makeOctokit(dispatch), pushCtx, new Set<GhaHook>([mergeHook]), 1);
+                expect(dispatch).not.toHaveBeenCalled();
+                expect(insertMock).not.toHaveBeenCalled();
+                expect(triggered).toEqual([{
+                    name: "namespace1-module1-hook1-after_sha",
+                    inputs: expect.any(Object),
+                    deduped: true
+                }]);
+            });
+
+            it('does not dispatch and reports an error when claiming fails', async () => {
+                dbTxMock.mockRejectedValueOnce(new Error("lock timeout"));
+                const dispatch = vi.fn().mockResolvedValue({status: 204});
+                const triggered = await hooks.runWorkflowForContext(
+                    // @ts-ignore
+                    makeOctokit(dispatch), pushCtx, new Set<GhaHook>([mergeHook]), 1);
+                expect(dispatch).not.toHaveBeenCalled();
+                expect(triggered).toEqual([expect.objectContaining({
+                    name: "namespace1-module1-hook1-after_sha",
+                    error: expect.stringContaining("Failed to record workflow run")
+                })]);
+            });
+
+            it('onPullRequest hooks never call claimRun', async () => {
+                const dispatch = vi.fn().mockResolvedValue({status: 204});
+                const prHook = {...mergeHook, hook: "onPullRequest" as HookType};
+                const spy = vi.spyOn(hooks, "claimRun");
+                await hooks.runWorkflowForContext(
+                    // @ts-ignore
+                    makeOctokit(dispatch), pushCtx, new Set<GhaHook>([prHook]), 1);
+                expect(spy).not.toHaveBeenCalled();
+                expect(dispatch).toHaveBeenCalledTimes(1);
+                spy.mockRestore();
+            });
         });
     });
 

@@ -4,7 +4,8 @@ import path from "path";
 import * as fs from "fs";
 import {glob} from "glob";
 import {load} from "js-yaml";
-import db, {gha_hooks, sql} from "./db/database.js";
+import db, {gha_hooks} from "./db/database.js";
+import {withAdvisoryLock} from "./db/locks.js";
 import {TheRootSchema} from "./gha_yaml.js";
 import {HookType} from "./__generated__/_enums.js";
 import {components} from "@octokit/openapi-types";
@@ -102,10 +103,7 @@ export class GhaLoader {
      */
     private async withBranchLock<T>(repo_full_name: string, branch: string, fn: (tx: Queryable) => Promise<T>): Promise<T | undefined> {
         try {
-            return await db.tx(async (tx) => {
-                await tx.query(sql`SELECT pg_advisory_xact_lock(hashtext(${repo_full_name}), hashtext(${branch}))`);
-                return fn(tx);
-            });
+            return await withAdvisoryLock(repo_full_name, branch, fn);
         } catch (e) {
             this.log.error(e, `Error acquiring hooks cache lock for branch ${branch} in repo ${repo_full_name}`);
             return undefined;
