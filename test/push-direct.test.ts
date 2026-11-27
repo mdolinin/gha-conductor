@@ -254,6 +254,24 @@ describe("direct push triggers", () => {
         expect(mock.pendingMocks()).toStrictEqual([]);
     }, timeout);
 
+    it("reads workflow_file_extension from the pre-push config", async () => {
+        findCandidateHooksMock.mockResolvedValue(snapshotOf(directHook()));
+        // first fetch is the pre-push config; the push changes the config on main, so the reload fetches again
+        const mock = nock("https://api.github.com")
+            .post("/app/installations/44167724/access_tokens")
+            .reply(200, {token: "test", permissions: {pull_requests: "write"}})
+            .get("/repos/example-org/example-repo/contents/.github%2Fgha-conductor-config.yaml")
+            .reply(200, "gha_hooks_file: .gha.yaml\nworkflow_file_extension: .yml")
+            .get("/repos/example-org/example-repo/contents/.github%2Fgha-conductor-config.yaml")
+            .reply(200, "gha_hooks_file: .gha.yaml\nworkflow_file_extension: .pushed");
+        const payload = clone(pushDirectPayload);
+        payload.commits[0].modified.push(".github/gha-conductor-config.yaml");
+        await probot.receive({name: "push", payload});
+        expect(mock.pendingMocks()).toStrictEqual([]);
+        expect(runWorkflowForContextMock).toHaveBeenCalledTimes(1);
+        expect(runWorkflowForContextMock.mock.calls[0][5]).toBe(".yml");
+    }, timeout);
+
     it("uncached branch loads nothing and dispatches nothing", async () => {
         countHooksForBranchMock.mockResolvedValue(0);
         nockPush();

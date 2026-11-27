@@ -16,6 +16,9 @@ vi.mock('../src/db/database', async (importOriginal) => {
     }
 });
 
+// test/setup.ts stubs findCandidateHooks globally; this file tests the real implementation.
+vi.mocked(DirectPush.prototype.findCandidateHooks).mockRestore();
+
 const logMock = {info: vi.fn(), warn: vi.fn(), debug: vi.fn(), error: vi.fn()};
 const log = logMock as unknown as Logger;
 const ZEROS = "0".repeat(40);

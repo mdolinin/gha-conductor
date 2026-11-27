@@ -110,11 +110,15 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
                 app.log.error(e, `Failed to load direct push hooks for branch ${pushBranch} in repo ${repoFullName}. No direct push hooks will be triggered`);
             }
         }
+        // dispatch inputs come from the pre-push state too, so read the extension before a config reload
+        const workflowFileExtension = snapshot.size > 0
+            ? await getValueFromConfig(context, repoFullName, "workflow_file_extension")
+            : "";
         await reloadHooksOnPush(context, repoFullName);
         if (!directPushEligible || snapshot.size === 0) {
             return;
         }
-        await triggerDirectPushHooks(context, repoFullName, pushBranch, pusher, snapshot);
+        await triggerDirectPushHooks(context, repoFullName, pushBranch, pusher, snapshot, workflowFileExtension);
     });
 
     async function reloadHooksOnPush(context: PushContext, repoFullName: string) {
@@ -164,7 +168,7 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
         }
     }
 
-    async function triggerDirectPushHooks(context: PushContext, repoFullName: string, branch: string, pusher: string, snapshot: Map<string, GhaHook[]>) {
+    async function triggerDirectPushHooks(context: PushContext, repoFullName: string, branch: string, pusher: string, snapshot: Map<string, GhaHook[]>, workflowFileExtension: string) {
         const payload = context.payload;
         const owner = payload.repository.owner?.login;
         if (!owner) {
@@ -213,7 +217,6 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
                 PUSH_FORCED: String(payload.forced),
             },
         };
-        const workflowFileExtension = await getValueFromConfig(context, repoFullName, "workflow_file_extension");
         const triggeredWorkflows = await hooks.runWorkflowForContext(context.octokit, ctx, triggeredHooks, pushCheck.checkRunId, undefined, workflowFileExtension);
         await reportTriggeredWorkflows(context.octokit, target, pushCheck, "onBranchMerge", after, triggeredWorkflows,
             "Already triggered by the pull request merge; see pr-merge.");

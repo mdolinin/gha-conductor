@@ -26,8 +26,8 @@
     "pushed_at": 1764237600
   },
   "pusher": {
-    "name": "release-bot",
-    "email": "release-bot@example.com"
+    "name": "ci-pipeline",
+    "email": "ci-pipeline@example.com"
   },
   "sender": {
     "login": "release-bot",
