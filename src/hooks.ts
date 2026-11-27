@@ -87,9 +87,15 @@ export function mapToHook(hook: GhaHooks): GhaHook {
         file_changes_matcher: hook.file_changes_matcher,
         slash_command: hook.slash_command ? hook.slash_command : undefined,
         hook: hook.hook,
-        ...(hook.direct_push_pushers ? {direct_push_pushers: hook.direct_push_pushers} : {}),
-        ...(hook.direct_push_message_matchers ? {direct_push_message_matchers: hook.direct_push_message_matchers} : {}),
+        ...optionalList("direct_push_pushers", hook.direct_push_pushers),
+        ...optionalList("direct_push_message_matchers", hook.direct_push_message_matchers),
     };
+}
+
+/** Postgres TEXT[] elements may be NULL; keeps the non-empty strings and omits the field when none remain. */
+function optionalList<K extends string>(key: K, values: Array<string | null> | null): { [P in K]?: string[] } {
+    const list = (values ?? []).filter((s): s is string => typeof s === "string" && s.length > 0);
+    return (list.length > 0 ? {[key]: list} : {}) as { [P in K]?: string[] };
 }
 
 export class Hooks {

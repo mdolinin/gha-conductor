@@ -81,6 +81,18 @@ describe("findCandidateHooks", () => {
         expect(res.size).toBe(0);
     });
 
+    it("drops null and empty array elements and omits lists that end up empty", async () => {
+        findAllMock.mockResolvedValue([
+            row({direct_push_pushers: [null, "", "release-bot"], direct_push_message_matchers: [null, ""]}),
+            row({pipeline_unique_prefix: "p2", direct_push_message_matchers: ["[release]", null]}),
+        ]);
+        const res = await new DirectPush(log).findCandidateHooks("org/example-app", "main", "release-bot");
+        const [h1] = res.get("p1")!;
+        expect(h1.direct_push_pushers).toEqual(["release-bot"]);
+        expect(h1).not.toHaveProperty("direct_push_message_matchers");
+        expect(res.get("p2")![0].direct_push_message_matchers).toEqual(["[release]"]);
+    });
+
     it("groups by pipeline_unique_prefix", async () => {
         findAllMock.mockResolvedValue([
             row({file_changes_matcher: "a/**"}), row({file_changes_matcher: "b/**"}), row({pipeline_unique_prefix: "p2"}),
