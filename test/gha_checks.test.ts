@@ -1462,6 +1462,22 @@ describe('gha_checks', () => {
             expect(checkRun.checkRunUrl).not.toContain('/pull/');
         });
 
+        it('createPRCheck logs the same target label when creating and after creating or failing', async () => {
+            const target = {...pushTarget, head: {sha: 'head456'}};
+            for (const create of [vi.fn().mockResolvedValue({data: {id: 77}}), vi.fn().mockRejectedValue(new Error('boom'))]) {
+                logMock.info.mockClear();
+                logMock.error.mockClear();
+                // @ts-ignore
+                await checks.createPRCheck({rest: {checks: {create}}}, target, 'onBranchMerge', 'abc123', 'push');
+                const lines = [...logMock.info.mock.calls.map(c => String(c[0])), ...logMock.error.mock.calls.map(c => String(c[1]))];
+                expect(lines).toHaveLength(2);
+                for (const line of lines) {
+                    expect(line).toContain('push abc123');
+                    expect(line).not.toContain('head456');
+                }
+            }
+        });
+
         it('createPRCheck for push without a created check falls back to commits url', async () => {
             const createCheckMock = vi.fn().mockRejectedValue(new Error('boom'));
             const octokit = {rest: {checks: {create: createCheckMock}}};

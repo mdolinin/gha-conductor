@@ -118,8 +118,9 @@ export class GhaChecks {
         base: { repo: { name: string; owner: { login: string } } }
     }, hookType: "onBranchMerge" | "onPullRequest" | "onPullRequestClose" | "onSlashCommand", merge_commit_sha: string, triggerEvent: TriggerEvent = "pull_request") {
         const checkName = this.hookToCheckName(hookType, triggerEvent);
-        this.log.info(`Creating ${checkName} check for ${pull_request.base.repo.owner.login}/${pull_request.base.repo.name}#${this.targetLabel(pull_request.number, merge_commit_sha, "")}`);
         const sha = hookType === "onBranchMerge" ? merge_commit_sha : pull_request.head.sha;
+        const label = this.targetLabel(pull_request.number, sha);
+        this.log.info(`Creating ${checkName} check for ${pull_request.base.repo.owner.login}/${pull_request.base.repo.name} ${label}`);
         const params: RestEndpointMethodTypes["checks"]["create"]["parameters"] = {
             owner: pull_request.base.repo.owner.login,
             repo: pull_request.base.repo.name,
@@ -138,9 +139,9 @@ export class GhaChecks {
             const resp = await octokit.rest.checks.create(params);
             checkRunId = resp.data.id;
             checkRunUrl = this.checksUrl(pull_request.base.repo.owner.login, pull_request.base.repo.name, pull_request.number, checkRunId);
-            this.log.info(`${checkName} check with id ${checkRunId} for ${this.targetLabel(pull_request.number, pull_request.head.sha)} created`);
+            this.log.info(`${checkName} check with id ${checkRunId} for ${label} created`);
         } catch (error) {
-            this.log.error(error, `Failed to create ${checkName} check for ${this.targetLabel(pull_request.number, pull_request.head.sha)}`);
+            this.log.error(error, `Failed to create ${checkName} check for ${label}`);
         }
         return {checkRunId, checkName, checkRunUrl, hookType};
     }
