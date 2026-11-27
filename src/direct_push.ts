@@ -9,6 +9,8 @@ type PushEvent = webhooks["schemas"]["webhook-push"];
 const ZERO_SHA = "0".repeat(40);
 const COMPARE_PAGE_SIZE = 100;
 const COMPARE_COMMIT_THRESHOLD = 20;
+const COMPARE_MAX_PAGES = 10;
+const COMPARE_MAX_FILES = 300;
 
 export interface PushChanges {
     files: string[];
@@ -59,8 +61,8 @@ export class DirectPush {
     }
 
     async collectChanges(octokit: InstanceType<typeof ProbotOctokit>, owner: string, repo: string, payload: PushEvent): Promise<PushChanges> {
-        const useCompare = payload.commits.length >= COMPARE_COMMIT_THRESHOLD
-            || (payload.forced && payload.before !== ZERO_SHA);
+        const useCompare = payload.before !== ZERO_SHA
+            && (payload.commits.length >= COMPARE_COMMIT_THRESHOLD || payload.forced);
         if (useCompare) {
             try {
                 return await this.compare(octokit, owner, repo, payload.before, payload.after);
@@ -78,17 +80,18 @@ export class DirectPush {
     private async compare(octokit: InstanceType<typeof ProbotOctokit>, owner: string, repo: string, before: string, after: string): Promise<PushChanges> {
         const files = new Set<string>();
         const messages: string[] = [];
-        for (let page = 1; ; page++) {
+        // pagination applies to commits; files are listed on the first page (max 300 for the whole comparison)
+        for (let page = 1; page <= COMPARE_MAX_PAGES; page++) {
             const {data} = await octokit.rest.repos.compareCommitsWithBasehead({
                 owner, repo, basehead: `${before}...${after}`, per_page: COMPARE_PAGE_SIZE, page,
             });
             const pageFiles = data.files ?? [];
-            pageFiles.forEach(f => files.add(f.filename));
-            if (page === 1) {
-                // commits are returned on every page; take them once
-                data.commits.forEach(c => messages.push(c.commit.message));
+            if (page === 1 && pageFiles.length >= COMPARE_MAX_FILES) {
+                this.log.warn(`Compare ${before}...${after} returned ${pageFiles.length} files for ${owner}/${repo}, the list may be truncated`);
             }
-            if (pageFiles.length < COMPARE_PAGE_SIZE) {
+            pageFiles.forEach(f => files.add(f.filename));
+            data.commits.forEach(c => messages.push(c.commit.message));
+            if (data.commits.length < COMPARE_PAGE_SIZE) {
                 break;
             }
         }

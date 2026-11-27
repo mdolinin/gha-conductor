@@ -198,14 +198,43 @@ describe("collectChanges", () => {
         expect(res.files).toContain("a1.ts");
     });
 
-    it("paginates and dedupes files", async () => {
-        const page1 = Array.from({length: 100}, (_, i) => ({filename: `f${i}`}));
+    it("pages by commits and collects messages from every page", async () => {
+        const files1 = Array.from({length: 100}, (_, i) => ({filename: `f${i}`}));
+        const commits1 = Array.from({length: 100}, (_, i) => ({commit: {message: `c${i}`}}));
         const compare = vi.fn()
-            .mockResolvedValueOnce({data: {files: page1, commits: [{commit: {message: "m"}}]}})
-            .mockResolvedValueOnce({data: {files: [{filename: "f0"}, {filename: "g"}], commits: [{commit: {message: "m"}}]}});
+            .mockResolvedValueOnce({data: {files: files1, commits: commits1}})
+            .mockResolvedValueOnce({data: {commits: [{commit: {message: "[release] late"}}]}});
         const res = await dp.collectChanges(octo(compare), "org", "example-app", mkPayload({forced: true}));
         expect(compare).toHaveBeenCalledTimes(2);
-        expect(res.files).toHaveLength(101);
+        expect(compare.mock.calls[1][0].page).toBe(2);
+        expect(res.files).toHaveLength(100);
+        expect(res.messages).toHaveLength(101);
+        expect(res.messages).toContain("[release] late");
+    });
+
+    it("stops after a full page followed by an empty page", async () => {
+        const commits1 = Array.from({length: 100}, (_, i) => ({commit: {message: `c${i}`}}));
+        const compare = vi.fn()
+            .mockResolvedValueOnce({data: {files: [{filename: "a"}], commits: commits1}})
+            .mockResolvedValueOnce({data: {commits: []}});
+        const res = await dp.collectChanges(octo(compare), "org", "example-app", mkPayload({forced: true}));
+        expect(compare).toHaveBeenCalledTimes(2);
+        expect(res.messages).toHaveLength(100);
+    });
+
+    it("warns when 300 files may be truncated", async () => {
+        const files = Array.from({length: 300}, (_, i) => ({filename: `f${i}`}));
+        const compare = vi.fn().mockResolvedValue({data: {files, commits: [{commit: {message: "m"}}]}});
+        await dp.collectChanges(octo(compare), "org", "example-app", mkPayload({forced: true}));
+        expect(logMock.warn).toHaveBeenCalled();
+    });
+
+    it("20 commits on a new branch use payload", async () => {
+        const compare = compareOk();
+        const commits = Array.from({length: 20}, (_, i) => payloadCommit(i));
+        const res = await dp.collectChanges(octo(compare), "org", "example-app", mkPayload({commits, before: ZEROS}));
+        expect(compare).not.toHaveBeenCalled();
+        expect(res.messages).toHaveLength(20);
     });
 
     it("compare failure falls back to payload", async () => {
