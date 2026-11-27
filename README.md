@@ -221,15 +221,20 @@ An invalid `directPush` is reported as an annotation on the PR check. When hooks
 
 Behavior to be aware of:
 
-- Whether a push is allowed is decided from the hook config as it was **before** the push (the workflow file extension is read the same way).
+- Whether a push is allowed is decided from the hook config as it was **before** the push.
   A change made in a direct push, such as adding a pusher or widening the files, takes effect from the next push.
+  The workflow file extension is read before the hooks are reloaded, from the cached app config; when that cache is cold, it comes from the default branch.
+- The cached hooks must not be newer than the push's `before` sha. Each cached hook records the sha it was loaded at, and the push triggers it only if `before` is that sha or ahead of it.
+  Hooks loaded at the pushed sha itself, at a sha `before` is behind or diverged from, or whose comparison fails (fail closed) are skipped. Hooks cached before this sha was recorded are used, with a warning.
+- If reloading the hooks for a push fails, that push triggers nothing (fails closed).
 - Pushes to branches whose hooks are not cached yet trigger nothing.
 - A hook runs at most once per merge commit sha, whichever of the PR merge path and the push path handles it first.
   This relies on the pushed sha being equal to the PR's `merge_commit_sha`, which holds for merges, squashes and rebases created by GitHub.
   If the push path comes second, `push-status` says "Already triggered by the pull request merge; see pr-merge."
   If the PR path comes second, `pr-merge` says "Already triggered by a direct push of this commit; see push-status."
 - A push that is a merge of a pull request into that branch is left to the PR merge path. A push counts as a PR merge when GitHub reports a merged PR for the pushed commit with `merge_commit_sha` equal to the pushed sha and `base.ref` equal to the branch. If that lookup fails with an API error, nothing triggers for that push (fails closed).
-- Pushes with no commits (for example creating a branch at an existing sha), tag pushes, and branch deletes never trigger.
+  That lookup can lag right after a merge, so when the push changes the hooks file of a hook that could fire, it is repeated up to 3 more times, 3 seconds apart, before the push is handled as a direct push.
+- Pushes that create a branch, tag pushes, and branch deletes never trigger. A new branch has no config from before the push.
 - The `push-status` check is created only when at least one hook matches.
 - For pushes of 20 or more commits, and for force pushes that are not new branches, changed files come from the compare API.
   GitHub documents up to 300 changed files and up to 250 commits per comparison. The file list comes from the first page only, and a warning is logged when it reaches 300.
