@@ -1014,3 +1014,112 @@ onSlashCommand:
         ]);
     });
 });
+
+describe('directPush schema', () => {
+    const loader = new GhaLoader({info: vi.fn(), error: vi.fn(), warn: vi.fn(), debug: vi.fn()} as unknown as Logger);
+
+    const buildYaml = (hook: string, directPushBlock: string, extraConditions = "") => `
+moduleName: example-c
+teamNamespace: domain-b
+
+sharedParams:
+  ROOT_DIR: "namespaces/domain-b/projects/example-c"
+
+${hook === "onPullRequest" ? "" : "onPullRequest: []\n\n"}${hook}:
+  - name: release
+    pipelineRef:
+      name: common-job
+      ref: main
+    pipelineRunValues:
+      params:
+        COMMAND: make release
+    triggerConditions:
+${hook === "onBranchMerge" ? "      destinationBranchMatchesAny:\n        - main\n" : ""}${extraConditions}      fileChangesMatchAny:
+        - "namespaces/domain-b/projects/example-c/**"
+${directPushBlock}`;
+
+    const validate = async (yaml: string) => {
+        // no other hooks registered, so the unique-prefix check cannot add annotations
+        findAllMock.mockReturnValueOnce([]);
+        const octokit = {
+            request: vi.fn().mockResolvedValue({
+                data: {content: Buffer.from(yaml).toString('base64')},
+                status: 200
+            }),
+        };
+        const diffEntries = [{filename: ".gha.yaml", contents_url: "contents_url"}];
+        // @ts-ignore
+        return loader.validateGhaYamlFiles(octokit, ".gha.yaml", diffEntries);
+    };
+
+    const merge = (directPush: string) => buildYaml("onBranchMerge", directPush);
+
+    it('accepts directPush with pusherIsAny only', async () => {
+        const annotations = await validate(merge(`      directPush:
+        pusherIsAny:
+          - release-bot
+`));
+        expect(annotations).toEqual([]);
+    });
+
+    it('accepts pusherIsAny with release-bot[bot]', async () => {
+        const annotations = await validate(merge(`      directPush:
+        pusherIsAny:
+          - "release-bot[bot]"
+        commitMessageContainsAny:
+          - "[release]"
+`));
+        expect(annotations).toEqual([]);
+    });
+
+    it('rejects empty pusherIsAny', async () => {
+        const annotations = await validate(merge(`      directPush:
+        pusherIsAny: []
+`));
+        expect(annotations.length).toBeGreaterThanOrEqual(1);
+    });
+
+    it('rejects empty-string pusher', async () => {
+        const annotations = await validate(merge(`      directPush:
+        pusherIsAny:
+          - ""
+`));
+        expect(annotations.length).toBeGreaterThanOrEqual(1);
+    });
+
+    it('rejects unknown key in directPush', async () => {
+        const annotations = await validate(merge(`      directPush:
+        pusherIsAny:
+          - release-bot
+        unknownKey: true
+`));
+        expect(annotations.length).toBeGreaterThanOrEqual(1);
+    });
+
+    it('rejects commitMessageContainsAny entry shorter than 3 chars', async () => {
+        const annotations = await validate(merge(`      directPush:
+        pusherIsAny:
+          - release-bot
+        commitMessageContainsAny:
+          - "ab"
+`));
+        expect(annotations.length).toBeGreaterThanOrEqual(1);
+    });
+
+    it('rejects empty commitMessageContainsAny', async () => {
+        const annotations = await validate(merge(`      directPush:
+        pusherIsAny:
+          - release-bot
+        commitMessageContainsAny: []
+`));
+        expect(annotations.length).toBeGreaterThanOrEqual(1);
+    });
+
+    it('rejects directPush under onPullRequest', async () => {
+        const annotations = await validate(buildYaml("onPullRequest", `      directPush:
+        pusherIsAny:
+          - release-bot
+`));
+        expect(annotations.length).toBeGreaterThanOrEqual(1);
+    });
+});

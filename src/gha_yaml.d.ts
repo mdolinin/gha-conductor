@@ -77,6 +77,18 @@ export type FileChangeMatcherSchema1 = string;
 export type TheFileChangesMatchAnySchema1 =
   PropertiesOnBranchMergeItemsAnyOf0PropertiesTriggerConditionsPropertiesFileChangesMatchAnyItems[];
 /**
+ * Logins (sender.login, exact and case-sensitive) allowed to trigger this hook by direct push.
+ *
+ * @minItems 1
+ */
+export type ThePusherIsAnySchema = [string, ...string[]];
+/**
+ * Optional substrings; the head commit message must contain at least one.
+ *
+ * @minItems 1
+ */
+export type TheCommitMessageContainsAnySchema = [string, ...string[]];
+/**
  * Workflow to run on Github branch merge event
  */
 export type TheOnBranchMergeSchema = PropertiesOnBranchMergeItems[];
@@ -203,6 +215,7 @@ export interface TheParamsSchema {
  */
 export interface TheTriggerConditionsSchema {
   fileChangesMatchAny: TheFileChangesMatchAnySchema;
+  directPush?: never;
   [k: string]: unknown;
 }
 /**
@@ -242,7 +255,15 @@ export interface TheParamsSchema1 {
 export interface TheTriggerConditionsSchema1 {
   destinationBranchMatchesAny: TheDestinationBranchMatchesAnySchema;
   fileChangesMatchAny: TheFileChangesMatchAnySchema1;
+  directPush?: TheDirectPushSchema;
   [k: string]: unknown;
+}
+/**
+ * Opt in to firing this hook on direct pushes (not only PR merges). The pusher is matched against the webhook sender.login only, never commit author or committer.
+ */
+export interface TheDirectPushSchema {
+  pusherIsAny: ThePusherIsAnySchema;
+  commitMessageContainsAny?: TheCommitMessageContainsAnySchema;
 }
 /**
  * Workflow to run on Github pull request close event, but not merged.
@@ -280,6 +301,7 @@ export interface TheParamsSchema2 {
  */
 export interface TheTriggerConditionsSchema2 {
   fileChangesMatchAny: TheFileChangesMatchAnySchema2;
+  directPush?: never;
   [k: string]: unknown;
 }
 /**
@@ -319,5 +341,6 @@ export interface TheParamsSchema3 {
 export interface TheTriggerConditionsSchema3 {
   slashCommands: TheSlashCommandsSchema;
   fileChangesMatchAny: TheFileChangesMatchAnySchema3;
+  directPush?: never;
   [k: string]: unknown;
 }
