@@ -592,7 +592,7 @@
                                                 "$id": "#/properties/onBranchMerge/items/anyOf/0/properties/triggerConditions/properties/directPush/properties/commitMessageContainsAny",
                                                 "type": "array",
                                                 "title": "The commitMessageContainsAny schema",
-                                                "description": "Optional substrings; any commit message in the push must contain at least one.",
+                                                "description": "Optional substrings; at least one commit message in the push must contain one of these.",
                                                 "minItems": 1,
                                                 "examples": [
                                                     [
