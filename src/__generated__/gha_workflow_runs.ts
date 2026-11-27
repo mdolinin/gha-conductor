@@ -11,6 +11,7 @@
 import {HookType} from './_enums.js'
 
 interface GhaWorkflowRuns {
+  branch: (string) | null
   check_run_id: (number) | null
   conclusion: (string) | null
   head_sha: string
@@ -36,6 +37,7 @@ interface GhaWorkflowRuns {
 export default GhaWorkflowRuns;
 
 interface GhaWorkflowRuns_InsertParameters {
+  branch?: (string) | null
   check_run_id?: (number) | null
   conclusion?: (string) | null
   head_sha: string

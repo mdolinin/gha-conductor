@@ -955,12 +955,13 @@ describe('gha hooks', () => {
                 existingRunsMock.mockResolvedValueOnce([]);
                 const claimed = await hooks.claimRun(runInsert, "main");
                 expect(claimed).toEqual(expect.objectContaining({id: 42}));
-                expect(insertMock).toHaveBeenCalledWith(runInsert);
+                expect(insertMock).toHaveBeenCalledWith({...runInsert, branch: "main"});
                 expect(runsFindMock).toHaveBeenCalledWith({
                     repo_full_name: "owner_login/repo_name",
                     name: "namespace1-module1-hook1",
                     merge_commit_sha: "after_sha",
-                    hook: "onBranchMerge"
+                    hook: "onBranchMerge",
+                    branch: "main",
                 });
                 expect(txQueryMock).toHaveBeenCalledTimes(1);
                 // find and insert both go through the tx
@@ -980,11 +981,29 @@ describe('gha hooks', () => {
                 expect(values).toEqual(["owner_login/repo_name", "dispatch:main"]);
             });
 
+            it('same sha on a different branch is not deduped', async () => {
+                // a row for this sha exists on "main" only; the lookup is scoped to the branch, so it finds nothing
+                existingRunsMock.mockImplementationOnce(async () => {
+                    const query = runsFindMock.mock.calls[runsFindMock.mock.calls.length - 1][0];
+                    return query.branch === "main" ? [{id: 7, status: null, conclusion: null, workflow_run_id: null}] : [];
+                });
+                const claimed = await hooks.claimRun(runInsert, "release");
+                expect(claimed).toEqual(expect.objectContaining({id: 42}));
+                expect(runsFindMock).toHaveBeenCalledWith({
+                    repo_full_name: "owner_login/repo_name",
+                    name: "namespace1-module1-hook1",
+                    merge_commit_sha: "after_sha",
+                    hook: "onBranchMerge",
+                    branch: "release",
+                });
+                expect(insertMock).toHaveBeenCalledWith({...runInsert, branch: "release"});
+            });
+
             it('failed earlier dispatch does not block retry', async () => {
                 existingRunsMock.mockResolvedValueOnce([{id: 7, status: "completed", conclusion: "failure", workflow_run_id: null}]);
                 const claimed = await hooks.claimRun(runInsert, "main");
                 expect(claimed).toEqual(expect.objectContaining({id: 42}));
-                expect(insertMock).toHaveBeenCalledWith(runInsert);
+                expect(insertMock).toHaveBeenCalledWith({...runInsert, branch: "main"});
             });
 
             it('failed run that was bound to a workflow run still blocks', async () => {

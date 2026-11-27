@@ -498,7 +498,8 @@ export class Hooks {
     }
 
     /**
-     * Records an onBranchMerge run unless one already exists for the same repo, hook prefix and merge commit sha.
+     * Records an onBranchMerge run unless one already exists for the same repo, hook prefix, merge commit sha and branch
+ * (the same commit fast-forwarded to another branch is a separate run).
      * A direct push and the merge of a PR for the same commit can both reach dispatch; the advisory lock makes the
      * check-then-insert atomic. The lock key ("dispatch:" + branch) is distinct from the hooks-cache key, so a git
      * clone holding the cache lock never blocks dispatch. Returns null when the run was already claimed. Throws on
@@ -510,7 +511,8 @@ export class Hooks {
                 repo_full_name: run.repo_full_name,
                 name: run.name,
                 merge_commit_sha: run.merge_commit_sha,
-                hook: "onBranchMerge"
+                hook: "onBranchMerge",
+                branch: branch,
             }).orderByDesc("id").all();
             // a row marked failed with no bound run comes from a failed dispatch and can never be re-run,
             // so it must not block a retry. Unbound rows with no status (204 dispatch) still count.
@@ -518,7 +520,7 @@ export class Hooks {
             if (existing) {
                 return null;
             }
-            const [inserted] = await gha_workflow_runs(tx).insert(run);
+            const [inserted] = await gha_workflow_runs(tx).insert({...run, branch});
             return inserted;
         });
     }

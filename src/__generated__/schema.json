@@ -200,6 +200,13 @@
     "name": "gha_workflow_runs",
     "columns": [
       {
+        "name": "branch",
+        "isNullable": true,
+        "hasDefault": false,
+        "typeId": 25,
+        "typeName": "TEXT"
+      },
+      {
         "name": "check_run_id",
         "isNullable": true,
         "hasDefault": false,
