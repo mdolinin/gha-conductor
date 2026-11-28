@@ -3,7 +3,8 @@ import {Logger, ProbotOctokit} from "probot";
 import type {RestEndpointMethodTypes} from "@octokit/plugin-rest-endpoint-methods";
 import {HookType} from "./__generated__/_enums.js";
 import db, {gha_hooks, gha_workflow_runs} from "./db/database.js";
-import {GhaHook} from "./gha_loader.js";
+import {withAdvisoryLock} from "./db/locks.js";
+import {GhaHook, TriggerEvent} from "./gha_loader.js";
 import {GhaHooks} from "./__generated__/index.js";
 import {load} from "js-yaml";
 import {anyOf, not} from "@databases/pg-typed";
@@ -28,6 +29,73 @@ export interface TriggeredWorkflow {
     name: string,
     inputs: any
     error?: string
+    deduped?: boolean
+}
+
+export interface DispatchContext {
+    owner: string;
+    repo: string;
+    defaultBranch: string;
+    triggerEvent: TriggerEvent;
+    prNumber: number | null;
+    /** base branch on PR runs, pushed branch on push runs */
+    branch: string;
+    /** PIPELINE_NAME suffix and head_sha column */
+    headSha: string;
+    mergeCommitSha: string;
+    /** common SERIALIZED_VARIABLES */
+    variables: Record<string, string | number>;
+}
+
+/**
+ * Picks one hook per unique prefix: the first hook (in order) with a positive file matcher that matches
+ * any of the changed files.
+ */
+export function matchHooksByFiles(groups: Map<string, GhaHook[]>, files: string[], log?: { info: (msg: string) => void }): Set<GhaHook> {
+    const triggeredHooks = new Set<GhaHook>();
+    groups.forEach((hooks) => {
+        let matched = false;
+        for (const hook of hooks) {
+            if (matched) {
+                break;
+            }
+            for (const file of files) {
+                if (!hook.file_changes_matcher.startsWith("!") && minimatch(file, hook.file_changes_matcher, {dot: true})) {
+                    log?.info(`File ${file} matches matcher ${hook.file_changes_matcher} for hook ${hook.pipeline_unique_prefix}`);
+                    triggeredHooks.add(hook);
+                    matched = true;
+                }
+            }
+        }
+    });
+    return triggeredHooks;
+}
+
+export function mapToHook(hook: GhaHooks): GhaHook {
+    return {
+        branch: hook.branch,
+        branch_head_sha: hook.branch_head_sha ? hook.branch_head_sha : undefined,
+        destination_branch_matcher: hook.destination_branch_matcher,
+        hook_name: hook.hook_name,
+        pipeline_name: hook.pipeline_name,
+        pipeline_params: hook.pipeline_params,
+        pipeline_ref: hook.pipeline_ref ? hook.pipeline_ref : undefined,
+        repo_full_name: hook.repo_full_name,
+        shared_params: hook.shared_params,
+        path_to_gha_yaml: hook.path_to_gha_yaml ? hook.path_to_gha_yaml : undefined,
+        pipeline_unique_prefix: hook.pipeline_unique_prefix,
+        file_changes_matcher: hook.file_changes_matcher,
+        slash_command: hook.slash_command ? hook.slash_command : undefined,
+        hook: hook.hook,
+        ...optionalList("direct_push_pushers", hook.direct_push_pushers),
+        ...optionalList("direct_push_message_matchers", hook.direct_push_message_matchers),
+    };
+}
+
+/** Postgres TEXT[] elements may be NULL; keeps the non-empty strings and omits the field when none remain. */
+function optionalList<K extends string>(key: K, values: Array<string | null> | null): { [P in K]?: string[] } {
+    const list = (values ?? []).filter((s): s is string => typeof s === "string" && s.length > 0);
+    return (list.length > 0 ? {[key]: list} : {}) as { [P in K]?: string[] };
 }
 
 export class Hooks {
@@ -44,7 +112,6 @@ export class Hooks {
                                slashCommand?: string | undefined
     ): Promise<Set<GhaHook>> {
         this.log.info(`Filtering hooks for ${hookType} on branch ${baseBranch} in repo ${repo_full_name}`);
-        const triggeredHooks = new Set<GhaHook>();
         const allHooks = new Map<string, GhaHook[]>();
         const {hooks: hooksFromPR, hookFilesModified} = hooksChangedInPR;
         if (hookType === "onBranchMerge") {
@@ -60,7 +127,7 @@ export class Hooks {
         } else if (hookType === "onSlashCommand") {
             if (!slashCommand) {
                 this.log.error("Slash command hook type requires a slash command");
-                return triggeredHooks;
+                return new Set<GhaHook>();
             }
             const mainHooks = await gha_hooks(db).find({
                 repo_full_name: repo_full_name,
@@ -81,31 +148,17 @@ export class Hooks {
             const prHooks = hooksFromPR.filter((hook) => hook.hook === hookType)
             this.mergeHooksFromDbWithPRHooksByUniquePrefix(mainHooks, prHooks, allHooks);
         }
-        allHooks.forEach((hooks) => {
-            let matched = false;
-            for (const hook of hooks) {
-                if (matched) {
-                    break;
-                }
-                for (const file of files_changed) {
-                    if (!hook.file_changes_matcher.startsWith("!") && minimatch(file, hook.file_changes_matcher, {dot: true})) {
-                        this.log.info(`File ${file} matches matcher ${hook.file_changes_matcher} for hook ${hook.pipeline_unique_prefix}`);
-                        triggeredHooks.add(hook);
-                        matched = true;
-                    }
-                }
-            }
-        });
-        return triggeredHooks
+        const triggeredHooks = matchHooksByFiles(allHooks, files_changed, this.log);
+        return triggeredHooks;
     }
 
     private mergeHooksFromDbWithPRHooksByUniquePrefix(mainHooks: GhaHooks[], prHooks: GhaHook[], allHooks: Map<string, GhaHook[]>) {
         const groupedMainHooks = new Map<string, GhaHook[]>();
         for (const hook of mainHooks) {
             if (!groupedMainHooks.has(hook.pipeline_unique_prefix)) {
-                groupedMainHooks.set(hook.pipeline_unique_prefix, [this.mapToHook(hook)]);
+                groupedMainHooks.set(hook.pipeline_unique_prefix, [mapToHook(hook)]);
             } else {
-                groupedMainHooks.get(hook.pipeline_unique_prefix)?.push(this.mapToHook(hook));
+                groupedMainHooks.get(hook.pipeline_unique_prefix)?.push(mapToHook(hook));
             }
         }
         const groupedPrHooks = new Map<string, GhaHook[]>();
@@ -124,25 +177,6 @@ export class Hooks {
         }
     }
 
-    private mapToHook(hook: GhaHooks) {
-        return {
-            branch: hook.branch,
-            branch_head_sha: hook.branch_head_sha ? hook.branch_head_sha : undefined,
-            destination_branch_matcher: hook.destination_branch_matcher,
-            hook_name: hook.hook_name,
-            pipeline_name: hook.pipeline_name,
-            pipeline_params: hook.pipeline_params,
-            pipeline_ref: hook.pipeline_ref ? hook.pipeline_ref : undefined,
-            repo_full_name: hook.repo_full_name,
-            shared_params: hook.shared_params,
-            path_to_gha_yaml: hook.path_to_gha_yaml ? hook.path_to_gha_yaml : undefined,
-            pipeline_unique_prefix: hook.pipeline_unique_prefix,
-            file_changes_matcher: hook.file_changes_matcher,
-            slash_command: hook.slash_command ? hook.slash_command : undefined,
-            hook: hook.hook
-        };
-    }
-
     async runWorkflow(octokit: InstanceType<typeof ProbotOctokit>,
                       pull_request: {
                           number: number;
@@ -159,7 +193,6 @@ export class Hooks {
                       commandTokens?: string[] | undefined,
                       workflowFileExtension: string = ".yaml"
     ): Promise<TriggeredWorkflow[]> {
-        const prNumber = pull_request.number;
         let pr_action = action;
         if (pull_request.merged) {
             pr_action = "merged";
@@ -168,28 +201,59 @@ export class Hooks {
         } else if (action === "synchronize") {
             pr_action = "opened";
         }
-        const headSha = pull_request.head.sha;
-        const common_serialized_variables = {
-            'PR_HEAD_REF': pull_request.head.ref,
-            'PR_HEAD_SHA': headSha,
-            'PR_BASE_REF': pull_request.base.ref,
-            'PR_BASE_SHA': pull_request.base.sha,
-            'PR_MERGE_SHA': merge_commit_sha,
-            'PR_NUMBER': prNumber,
-            'PR_ACTION': pr_action,
-        }
-        this.log.info(`Searching for workflow to run for PR #${prNumber} with action ${action}`);
+        const ctx: DispatchContext = {
+            owner: pull_request.base.repo.owner.login,
+            repo: pull_request.base.repo.name,
+            defaultBranch: pull_request.base.repo.default_branch,
+            triggerEvent: "pull_request",
+            prNumber: pull_request.number,
+            branch: pull_request.base.ref,
+            headSha: pull_request.head.sha,
+            mergeCommitSha: merge_commit_sha,
+            variables: {
+                'PR_HEAD_REF': pull_request.head.ref,
+                'PR_HEAD_SHA': pull_request.head.sha,
+                'PR_BASE_REF': pull_request.base.ref,
+                'PR_BASE_SHA': pull_request.base.sha,
+                'PR_MERGE_SHA': merge_commit_sha,
+                'PR_NUMBER': pull_request.number,
+                'PR_ACTION': pr_action,
+            }
+        };
+        this.log.info(`Searching for workflow to run for PR #${pull_request.number} with action ${action}`);
+        return this.runWorkflowForContext(octokit, ctx, triggeredHooks, prCheckId, commandTokens, workflowFileExtension);
+    }
+
+    async runWorkflowForContext(octokit: InstanceType<typeof ProbotOctokit>,
+                                ctx: DispatchContext,
+                                triggeredHooks: Set<GhaHook>,
+                                prCheckId: number,
+                                commandTokens?: string[] | undefined,
+                                workflowFileExtension: string = ".yaml"
+    ): Promise<TriggeredWorkflow[]> {
+        const prNumber = ctx.prNumber;
+        const headSha = ctx.headSha;
+        const merge_commit_sha = ctx.mergeCommitSha;
+        const triggerLabel = prNumber !== null ? `PR#${prNumber}` : `push ${headSha}`;
         const triggeredPipelines: TriggeredWorkflow[] = [];
         for (const hook of triggeredHooks) {
-            const owner = pull_request.base.repo.owner.login;
-            const repo = pull_request.base.repo.name;
+            const owner = ctx.owner;
+            const repo = ctx.repo;
             const repoFullName = `${owner}/${repo}`;
-            const pipeline_ref = hook.pipeline_ref ? hook.pipeline_ref : pull_request.base.repo.default_branch;
+            const pipeline_ref = hook.pipeline_ref ? hook.pipeline_ref : ctx.defaultBranch;
             const workflow_id = `${hook.pipeline_name}${workflowFileExtension}`;
             const pipelineUniquePrefix = hook.pipeline_unique_prefix;
             const pipeline_name = `${pipelineUniquePrefix}-${headSha}`;
             let sharedParams = hook.shared_params;
             let pipelineParams = hook.pipeline_params;
+            // only merge runs can race with push runs, so only they get the concurrency variables
+            const common_serialized_variables: Record<string, string | number> = {
+                ...ctx.variables,
+                ...(hook.hook === "onBranchMerge" ? {
+                    TRIGGER_EVENT: ctx.triggerEvent,
+                    CONCURRENCY_KEY: `${pipelineUniquePrefix}-${ctx.branch}`,
+                } : {}),
+            };
             // merge all shared and pipeline params and common_serialized_variables
             let serialized_variables = {
                 ...common_serialized_variables,
@@ -210,7 +274,7 @@ export class Hooks {
                 });
                 if (resp.data.state !== "active") {
                     this.log.warn(`Workflow ${workflow_id} is not active in repo ${owner}/${repo}`);
-                    await this.createNewRun(pipelineUniquePrefix, headSha, merge_commit_sha, pipeline_name, inputs, prNumber, prCheckId, hook.hook, repoFullName, true);
+                    await this.createNewRun(pipelineUniquePrefix, headSha, merge_commit_sha, pipeline_name, inputs, prNumber, prCheckId, hook.hook, repoFullName, true, ctx.triggerEvent);
                     triggeredPipelines.push({
                         name: pipeline_name,
                         inputs: inputs,
@@ -236,7 +300,7 @@ export class Hooks {
                         // check if PIPELINE_NAME and SERIALIZED_VARIABLES are required
                         if (!workflowInputsMap.has("PIPELINE_NAME") || !workflowInputsMap.has("SERIALIZED_VARIABLES")) {
                             this.log.warn(`Workflow ${workflow_id} does not have required inputs PIPELINE_NAME and SERIALIZED_VARIABLES`);
-                            await this.createNewRun(pipelineUniquePrefix, headSha, merge_commit_sha, pipeline_name, inputs, prNumber, prCheckId, hook.hook, repoFullName, true);
+                            await this.createNewRun(pipelineUniquePrefix, headSha, merge_commit_sha, pipeline_name, inputs, prNumber, prCheckId, hook.hook, repoFullName, true, ctx.triggerEvent);
                             triggeredPipelines.push({
                                 name: pipeline_name,
                                 inputs: inputs,
@@ -253,7 +317,7 @@ export class Hooks {
                                 if (serialized_variables[key] === undefined) {
                                     if (!value.default) {
                                         this.log.warn(`Workflow ${workflow_id} requires input ${key} which is missing in SERIALIZED_VARIABLES and has no default value`);
-                                        await this.createNewRun(pipelineUniquePrefix, headSha, merge_commit_sha, pipeline_name, inputs, prNumber, prCheckId, hook.hook, repoFullName, true);
+                                        await this.createNewRun(pipelineUniquePrefix, headSha, merge_commit_sha, pipeline_name, inputs, prNumber, prCheckId, hook.hook, repoFullName, true, ctx.triggerEvent);
                                         triggeredPipelines.push({
                                             name: pipeline_name,
                                             inputs: inputs,
@@ -269,7 +333,7 @@ export class Hooks {
                         }
                     } else {
                         this.log.warn(`Failed to get workflow ${workflow_id} content in repo ${owner}/${repo}`);
-                        await this.createNewRun(pipelineUniquePrefix, headSha, merge_commit_sha, pipeline_name, inputs, prNumber, prCheckId, hook.hook, repoFullName, true);
+                        await this.createNewRun(pipelineUniquePrefix, headSha, merge_commit_sha, pipeline_name, inputs, prNumber, prCheckId, hook.hook, repoFullName, true, ctx.triggerEvent);
                         triggeredPipelines.push({
                             name: pipeline_name,
                             inputs: inputs,
@@ -279,7 +343,7 @@ export class Hooks {
                     }
                 } catch (e) {
                     this.log.warn(e, `Failed to get workflow ${workflow_id} content in repo ${owner}/${repo}`);
-                    await this.createNewRun(pipelineUniquePrefix, headSha, merge_commit_sha, pipeline_name, inputs, prNumber, prCheckId, hook.hook, repoFullName, true);
+                    await this.createNewRun(pipelineUniquePrefix, headSha, merge_commit_sha, pipeline_name, inputs, prNumber, prCheckId, hook.hook, repoFullName, true, ctx.triggerEvent);
                     triggeredPipelines.push({
                         name: pipeline_name,
                         inputs: inputs,
@@ -289,7 +353,7 @@ export class Hooks {
                 }
             } catch (e) {
                 this.log.warn(e, `Failed to get workflow ${workflow_id} in repo ${owner}/${repo}`);
-                await this.createNewRun(pipelineUniquePrefix, headSha, merge_commit_sha, pipeline_name, inputs, prNumber, prCheckId, hook.hook, repoFullName, true);
+                await this.createNewRun(pipelineUniquePrefix, headSha, merge_commit_sha, pipeline_name, inputs, prNumber, prCheckId, hook.hook, repoFullName, true, ctx.triggerEvent);
                 triggeredPipelines.push({
                     name: pipeline_name,
                     inputs: inputs,
@@ -300,7 +364,7 @@ export class Hooks {
             if (hook.hook === "onSlashCommand") {
                 if (!commandTokens) {
                     this.log.error("Slash command hook type requires a slash command");
-                    await this.createNewRun(pipelineUniquePrefix, headSha, merge_commit_sha, pipeline_name, inputs, prNumber, prCheckId, hook.hook, repoFullName, true);
+                    await this.createNewRun(pipelineUniquePrefix, headSha, merge_commit_sha, pipeline_name, inputs, prNumber, prCheckId, hook.hook, repoFullName, true, ctx.triggerEvent);
                     triggeredPipelines.push({
                         name: pipeline_name,
                         inputs: inputs,
@@ -311,7 +375,7 @@ export class Hooks {
                     const command = commandTokens[0];
                     if (hook.slash_command !== command) {
                         this.log.info(`Slash command ${command} does not match hook slash command ${hook.slash_command}`);
-                        await this.createNewRun(pipelineUniquePrefix, headSha, merge_commit_sha, pipeline_name, inputs, prNumber, prCheckId, hook.hook, repoFullName, true);
+                        await this.createNewRun(pipelineUniquePrefix, headSha, merge_commit_sha, pipeline_name, inputs, prNumber, prCheckId, hook.hook, repoFullName, true, ctx.triggerEvent);
                         triggeredPipelines.push({
                             name: pipeline_name,
                             inputs: inputs,
@@ -351,14 +415,33 @@ export class Hooks {
             // Insert the record BEFORE dispatching: the workflow_job.queued webhook can be handled before the
             // dispatch call returns, and it must find this (still unbound) record rather than an older one
             // with the same pipeline_run_name.
-            const workflowRun = await this.createNewRun(pipelineUniquePrefix, headSha, merge_commit_sha, pipeline_name, inputs, prNumber, prCheckId, hook.hook, repoFullName);
+            let workflowRun: { id: number };
+            if (hook.hook === "onBranchMerge") {
+                // a direct push and the PR merge for the same commit can both get here: claim the run atomically
+                let claimed: { id: number } | null;
+                try {
+                    claimed = await this.claimRun(this.buildRunRecord(pipelineUniquePrefix, headSha, merge_commit_sha, pipeline_name, inputs, prNumber, prCheckId, hook.hook, repoFullName, false, ctx.triggerEvent), ctx.branch);
+                } catch (e) {
+                    this.log.error(e, `Failed to record workflow run ${pipelineUniquePrefix} for ${triggerLabel}`);
+                    triggeredPipelines.push({name: pipeline_name, inputs: inputs, error: `Failed to record workflow run: ${e}`});
+                    continue;
+                }
+                if (!claimed) {
+                    this.log.info(`Workflow ${pipelineUniquePrefix} already ran for merge commit ${merge_commit_sha}, skipping (${triggerLabel})`);
+                    triggeredPipelines.push({name: pipeline_name, inputs: inputs, deduped: true});
+                    continue;
+                }
+                workflowRun = claimed;
+            } else {
+                workflowRun = await this.createNewRun(pipelineUniquePrefix, headSha, merge_commit_sha, pipeline_name, inputs, prNumber, prCheckId, hook.hook, repoFullName, false, ctx.triggerEvent);
+            }
             try {
                 const resp = await octokit.rest.actions.createWorkflowDispatch(workflowDispatch);
-                this.log.info(`Workflow ${pipelineUniquePrefix} triggered successfully for PR#${prNumber}`);
+                this.log.info(`Workflow ${pipelineUniquePrefix} triggered successfully for ${triggerLabel}`);
                 await this.bindRunDetails(workflowRun.id, resp, pipelineUniquePrefix);
                 triggeredPipelines.push({name: pipeline_name, inputs: inputs});
             } catch (e) {
-                this.log.error(e, "Failed to trigger workflow " + pipelineUniquePrefix + " for PR#" + prNumber);
+                this.log.error(e, "Failed to trigger workflow " + pipelineUniquePrefix + " for " + triggerLabel);
                 await gha_workflow_runs(db).update({id: workflowRun.id}, {status: "completed", conclusion: "failure"});
                 triggeredPipelines.push({
                     name: pipeline_name,
@@ -375,11 +458,29 @@ export class Hooks {
                        mergeCommitSha: string,
                        pipelineRunName: string,
                        workflowRunInputs: Record<string, string>,
-                       prNumber: number,
+                       prNumber: number | null,
                        prCheckId: number,
                        hookType: "onBranchMerge" | "onPullRequest" | "onPullRequestClose" | "onSlashCommand",
                        repoFullName: string,
-                       withError: boolean = false
+                       withError: boolean = false,
+                       triggerEvent: TriggerEvent = "pull_request"
+    ) {
+        const workflowRun = this.buildRunRecord(workflowRunName, headSha, mergeCommitSha, pipelineRunName, workflowRunInputs, prNumber, prCheckId, hookType, repoFullName, withError, triggerEvent);
+        const [inserted] = await gha_workflow_runs(db).insert(workflowRun);
+        return inserted;
+    }
+
+    private buildRunRecord(workflowRunName: string,
+                           headSha: string,
+                           mergeCommitSha: string,
+                           pipelineRunName: string,
+                           workflowRunInputs: Record<string, string>,
+                           prNumber: number | null,
+                           prCheckId: number,
+                           hookType: "onBranchMerge" | "onPullRequest" | "onPullRequestClose" | "onSlashCommand",
+                           repoFullName: string,
+                           withError: boolean,
+                           triggerEvent: TriggerEvent
     ) {
         let workflowRun = {
             name: workflowRunName,
@@ -391,6 +492,7 @@ export class Hooks {
             pr_check_id: prCheckId,
             hook: hookType,
             repo_full_name: repoFullName,
+            ...(triggerEvent === "push" ? {trigger_event: triggerEvent} : {}),
         }
         if (withError) {
             workflowRun = Object.assign(workflowRun, {
@@ -398,8 +500,35 @@ export class Hooks {
                 conclusion: "failure"
             });
         }
-        const [inserted] = await gha_workflow_runs(db).insert(workflowRun);
-        return inserted;
+        return workflowRun;
+    }
+
+    /**
+     * Records an onBranchMerge run unless one already exists for the same repo, hook prefix, merge commit sha and branch
+ * (the same commit fast-forwarded to another branch is a separate run).
+     * A direct push and the merge of a PR for the same commit can both reach dispatch; the advisory lock makes the
+     * check-then-insert atomic. The lock key ("dispatch:" + branch) is distinct from the hooks-cache key, so a git
+     * clone holding the cache lock never blocks dispatch. Returns null when the run was already claimed. Throws on
+     * lock/DB errors; callers must not dispatch without a recorded row.
+     */
+    async claimRun(run: ReturnType<Hooks["buildRunRecord"]>, branch: string): Promise<{ id: number } | null> {
+        return withAdvisoryLock(run.repo_full_name, `dispatch:${branch}`, async (tx) => {
+            const candidates = await gha_workflow_runs(tx).find({
+                repo_full_name: run.repo_full_name,
+                name: run.name,
+                merge_commit_sha: run.merge_commit_sha,
+                hook: "onBranchMerge",
+                branch: branch,
+            }).orderByDesc("id").all();
+            // a row marked failed with no bound run comes from a failed dispatch and can never be re-run,
+            // so it must not block a retry. Unbound rows with no status (204 dispatch) still count.
+            const existing = candidates.find(r => !(r.status === "completed" && r.conclusion === "failure" && r.workflow_run_id == null));
+            if (existing) {
+                return null;
+            }
+            const [inserted] = await gha_workflow_runs(tx).insert({...run, branch});
+            return inserted;
+        });
     }
 
     /**

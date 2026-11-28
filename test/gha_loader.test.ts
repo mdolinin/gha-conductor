@@ -1,5 +1,5 @@
 import {vi, describe, beforeEach, afterEach, expect, it} from "vitest";
-import {GhaLoader, resolveFileChangesMatcher} from "../src/gha_loader.js";
+import {GhaLoader, normalizeDirectPush, resolveFileChangesMatcher} from "../src/gha_loader.js";
 import {Logger} from "probot";
 import * as fs from "fs";
 
@@ -1012,5 +1012,186 @@ onSlashCommand:
             ["onPullRequestClose", "namespaces/platform/src/**"],
             ["onSlashCommand", "namespaces/platform/src/**"],
         ]);
+    });
+});
+
+describe('directPush schema', () => {
+    const loader = new GhaLoader({info: vi.fn(), error: vi.fn(), warn: vi.fn(), debug: vi.fn()} as unknown as Logger);
+
+    const buildYaml = (hook: string, directPushBlock: string, extraConditions = "") => `
+moduleName: example-c
+teamNamespace: domain-b
+
+sharedParams:
+  ROOT_DIR: "namespaces/domain-b/projects/example-c"
+
+${hook === "onPullRequest" ? "" : "onPullRequest: []\n\n"}${hook}:
+  - name: release
+    pipelineRef:
+      name: common-job
+      ref: main
+    pipelineRunValues:
+      params:
+        COMMAND: make release
+    triggerConditions:
+${hook === "onBranchMerge" ? "      destinationBranchMatchesAny:\n        - main\n" : ""}${extraConditions}      fileChangesMatchAny:
+        - "namespaces/domain-b/projects/example-c/**"
+${directPushBlock}`;
+
+    const validate = async (yaml: string) => {
+        // no other hooks registered, so the unique-prefix check cannot add annotations
+        findAllMock.mockReturnValueOnce([]);
+        const octokit = {
+            request: vi.fn().mockResolvedValue({
+                data: {content: Buffer.from(yaml).toString('base64')},
+                status: 200
+            }),
+        };
+        const diffEntries = [{filename: ".gha.yaml", contents_url: "contents_url"}];
+        // @ts-ignore
+        return loader.validateGhaYamlFiles(octokit, ".gha.yaml", diffEntries);
+    };
+
+    const merge = (directPush: string) => buildYaml("onBranchMerge", directPush);
+
+    it('accepts directPush with pusherIsAny only', async () => {
+        const annotations = await validate(merge(`      directPush:
+        pusherIsAny:
+          - release-bot
+`));
+        expect(annotations).toEqual([]);
+    });
+
+    it('accepts pusherIsAny with release-bot[bot]', async () => {
+        const annotations = await validate(merge(`      directPush:
+        pusherIsAny:
+          - "release-bot[bot]"
+        commitMessageContainsAny:
+          - "[release]"
+`));
+        expect(annotations).toEqual([]);
+    });
+
+    it('rejects empty pusherIsAny', async () => {
+        const annotations = await validate(merge(`      directPush:
+        pusherIsAny: []
+`));
+        expect(annotations.length).toBeGreaterThanOrEqual(1);
+    });
+
+    it('rejects empty-string pusher', async () => {
+        const annotations = await validate(merge(`      directPush:
+        pusherIsAny:
+          - ""
+`));
+        expect(annotations.length).toBeGreaterThanOrEqual(1);
+    });
+
+    it('rejects unknown key in directPush', async () => {
+        const annotations = await validate(merge(`      directPush:
+        pusherIsAny:
+          - release-bot
+        unknownKey: true
+`));
+        expect(annotations.length).toBeGreaterThanOrEqual(1);
+    });
+
+    it('rejects commitMessageContainsAny entry shorter than 3 chars', async () => {
+        const annotations = await validate(merge(`      directPush:
+        pusherIsAny:
+          - release-bot
+        commitMessageContainsAny:
+          - "ab"
+`));
+        expect(annotations.length).toBeGreaterThanOrEqual(1);
+    });
+
+    it('rejects empty commitMessageContainsAny', async () => {
+        const annotations = await validate(merge(`      directPush:
+        pusherIsAny:
+          - release-bot
+        commitMessageContainsAny: []
+`));
+        expect(annotations.length).toBeGreaterThanOrEqual(1);
+    });
+
+    it('rejects directPush under onPullRequest', async () => {
+        const annotations = await validate(buildYaml("onPullRequest", `      directPush:
+        pusherIsAny:
+          - release-bot
+`));
+        expect(annotations.length).toBeGreaterThanOrEqual(1);
+    });
+});
+
+describe('normalizeDirectPush', () => {
+    it('fails closed on malformed input', () => {
+        expect(normalizeDirectPush({pusherIsAny: "release-bot"})).toBeNull();
+        expect(normalizeDirectPush({pusherIsAny: []})).toBeNull();
+        expect(normalizeDirectPush({pusherIsAny: [""]})).toBeNull();
+        expect(normalizeDirectPush({pusherIsAny: ["a"], commitMessageContainsAny: ["ab"]})).toBeNull();
+        expect(normalizeDirectPush({pusherIsAny: ["a"], commitMessageContainsAny: []})).toBeNull();
+        expect(normalizeDirectPush(undefined)).toBeNull();
+    });
+
+    it('normalizes valid input', () => {
+        expect(normalizeDirectPush({
+            pusherIsAny: ["release-bot"],
+            commitMessageContainsAny: ["promote example-app"]
+        })).toEqual({pushers: ["release-bot"], messageMatchers: ["promote example-app"]});
+        expect(normalizeDirectPush({pusherIsAny: ["release-bot"]})).toEqual({pushers: ["release-bot"]});
+    });
+});
+
+describe('getGhaHooks directPush', () => {
+    const warn = vi.fn();
+    const loader = new GhaLoader({info: vi.fn(), error: vi.fn(), warn, debug: vi.fn()} as unknown as Logger);
+    const build = (extra: object, hook = "onBranchMerge") => ({
+        moduleName: "example-c",
+        teamNamespace: "domain-b",
+        [hook]: [{
+            name: "release",
+            pipelineRef: {name: "common-job", ref: "main"},
+            pipelineRunValues: {params: {COMMAND: "make release"}},
+            triggerConditions: {
+                ...(hook === "onBranchMerge" ? {destinationBranchMatchesAny: ["main"]} : {}),
+                fileChangesMatchAny: ["a/**", "b/**"],
+                ...extra
+            }
+        }]
+    });
+    const flatten = (yaml: object) =>
+        // @ts-ignore private
+        loader.getGhaHooks(yaml, ".gha.yaml", "org/repo", "main", "sha") as any[];
+
+    it('copies directPush onto every flattened onBranchMerge row', () => {
+        const hooks = flatten(build({directPush: {pusherIsAny: ["release-bot"], commitMessageContainsAny: ["promote example-app"]}}));
+        expect(hooks).toHaveLength(2);
+        for (const h of hooks) {
+            expect(h.direct_push_pushers).toEqual(["release-bot"]);
+            expect(h.direct_push_message_matchers).toEqual(["promote example-app"]);
+        }
+    });
+
+    it('omits the fields when not opted in', () => {
+        const hooks = flatten(build({}));
+        for (const h of hooks) {
+            expect(h).not.toHaveProperty("direct_push_pushers");
+            expect(h).not.toHaveProperty("direct_push_message_matchers");
+        }
+    });
+
+    it('warns and omits the fields when directPush is malformed', () => {
+        warn.mockClear();
+        const hooks = flatten(build({directPush: {pusherIsAny: []}}));
+        expect(hooks).toHaveLength(2);
+        expect(hooks[0]).not.toHaveProperty("direct_push_pushers");
+        expect(warn).toHaveBeenCalled();
+    });
+
+    it('directPush under onPullRequest is ignored', () => {
+        const hooks = flatten(build({directPush: {pusherIsAny: ["release-bot"]}}, "onPullRequest"));
+        expect(hooks).toHaveLength(2);
+        for (const h of hooks) expect(h).not.toHaveProperty("direct_push_pushers");
     });
 });

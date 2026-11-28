@@ -5,6 +5,7 @@ import db, {gha_workflow_runs} from "./db/database.js";
 import {GhaWorkflowRuns} from "./__generated__/index.js";
 import {anyOf, not} from "@databases/pg-typed";
 import {TriggeredWorkflow} from "./hooks.js";
+import type {TriggerEvent} from "./gha_loader.js";
 
 type CheckRunRerequestedEvent = webhooks["schemas"]["webhook-check-run-rerequested"];
 type WorkflowJobCompletedEvent = webhooks["schemas"]["webhook-workflow-job-completed"];
@@ -22,7 +23,8 @@ export enum PRCheckName {
     PRStatus = "pr-status",
     PRMerge = "pr-merge",
     PRClose = "pr-close",
-    PRSlashCommand = "pr-slash-command"
+    PRSlashCommand = "pr-slash-command",
+    PushStatus = "push-status"
 }
 
 export enum PRCheckAction {
@@ -82,7 +84,22 @@ export class GhaChecks {
         return null;
     }
 
-    private hookToCheckName(hookType: "onBranchMerge" | "onPullRequest" | "onPullRequestClose" | "onSlashCommand") {
+    private checksUrl(owner: string, repo: string, prNumber: number | null, checkRunId?: number) {
+        if (prNumber === null) {
+            return checkRunId ? `https://github.com/${owner}/${repo}/runs/${checkRunId}` : `https://github.com/${owner}/${repo}/commits`;
+        }
+        const base = `https://github.com/${owner}/${repo}/pull/${prNumber}/checks`;
+        return checkRunId ? `${base}?check_run_id=${checkRunId}` : base;
+    }
+
+    private targetLabel(prNumber: number | null, sha: string, prefix = "PR #") {
+        return prNumber === null ? `push ${sha}` : `${prefix}${prNumber}`;
+    }
+
+    private hookToCheckName(hookType: "onBranchMerge" | "onPullRequest" | "onPullRequestClose" | "onSlashCommand", triggerEvent: TriggerEvent = "pull_request") {
+        if (triggerEvent === "push") {
+            return PRCheckName.PushStatus;
+        }
         switch (hookType) {
             case "onPullRequest":
                 return PRCheckName.PRStatus;
@@ -96,13 +113,14 @@ export class GhaChecks {
     }
 
     async createPRCheck(octokit: InstanceType<typeof ProbotOctokit>, pull_request: {
-        number: number;
+        number: number | null;
         head: { sha: string };
         base: { repo: { name: string; owner: { login: string } } }
-    }, hookType: "onBranchMerge" | "onPullRequest" | "onPullRequestClose" | "onSlashCommand", merge_commit_sha: string) {
-        const checkName = this.hookToCheckName(hookType);
-        this.log.info(`Creating ${checkName} check for ${pull_request.base.repo.owner.login}/${pull_request.base.repo.name}#${pull_request.number}`);
+    }, hookType: "onBranchMerge" | "onPullRequest" | "onPullRequestClose" | "onSlashCommand", merge_commit_sha: string, triggerEvent: TriggerEvent = "pull_request") {
+        const checkName = this.hookToCheckName(hookType, triggerEvent);
         const sha = hookType === "onBranchMerge" ? merge_commit_sha : pull_request.head.sha;
+        const label = this.targetLabel(pull_request.number, sha);
+        this.log.info(`Creating ${checkName} check for ${pull_request.base.repo.owner.login}/${pull_request.base.repo.name} ${label}`);
         const params: RestEndpointMethodTypes["checks"]["create"]["parameters"] = {
             owner: pull_request.base.repo.owner.login,
             repo: pull_request.base.repo.name,
@@ -115,26 +133,26 @@ export class GhaChecks {
                 summary: `Processing hooks for ${hookType} to determine workflows to run`
             }
         }
-        let checkRunUrl = `https://github.com/${pull_request.base.repo.owner.login}/${pull_request.base.repo.name}/pull/${pull_request.number}/checks`;
+        let checkRunUrl = this.checksUrl(pull_request.base.repo.owner.login, pull_request.base.repo.name, pull_request.number);
         let checkRunId = 0;
         try {
             const resp = await octokit.rest.checks.create(params);
             checkRunId = resp.data.id;
-            checkRunUrl = `${checkRunUrl}?check_run_id=${checkRunId}`
-            this.log.info(`${checkName} check with id ${checkRunId} for PR #${pull_request.number} created`);
+            checkRunUrl = this.checksUrl(pull_request.base.repo.owner.login, pull_request.base.repo.name, pull_request.number, checkRunId);
+            this.log.info(`${checkName} check with id ${checkRunId} for ${label} created`);
         } catch (error) {
-            this.log.error(error, `Failed to create ${checkName} check for PR #${pull_request.number}`);
+            this.log.error(error, `Failed to create ${checkName} check for ${label}`);
         }
         return {checkRunId, checkName, checkRunUrl, hookType};
     }
 
     async createWorkflowRunCheckErrored(octokit: InstanceType<typeof ProbotOctokit>, pull_request: {
-        number: number;
+        number: number | null;
         head: { sha: string };
         base: { repo: { name: string; owner: { login: string } } }
     }, hookType: "onBranchMerge" | "onPullRequest" | "onPullRequestClose" | "onSlashCommand", merge_commit_sha: string, erroredWorkflow: TriggeredWorkflow) {
         const {checkName} = this.parseHeadShaFromJobName(erroredWorkflow.name);
-        this.log.info(`Creating ${checkName} check for ${pull_request.base.repo.owner.login}/${pull_request.base.repo.name}#${pull_request.number}`);
+        this.log.info(`Creating ${checkName} check for ${pull_request.base.repo.owner.login}/${pull_request.base.repo.name}#${this.targetLabel(pull_request.number, pull_request.head.sha, "")}`);
         const sha = hookType === "onBranchMerge" ? merge_commit_sha : pull_request.head.sha;
         const summary = `<details><summary>❌: ${checkName}</summary><p>\n` +
             `\n` +
@@ -179,15 +197,15 @@ export class GhaChecks {
             }, {
                 status: check.status,
                 check_run_id: check.id,
-                workflow_run_url: `https://github.com/${pull_request.base.repo.owner.login}/${pull_request.base.repo.name}/pull/${pull_request.number}/checks?check_run_id=${check.id}`
+                workflow_run_url: this.checksUrl(pull_request.base.repo.owner.login, pull_request.base.repo.name, pull_request.number, check.id)
             });
         } catch (error) {
-            this.log.error(error, `Failed to create ${checkName} check for PR #${pull_request.number}`);
+            this.log.error(error, `Failed to create ${checkName} check for ${this.targetLabel(pull_request.number, pull_request.head.sha)}`);
         }
     }
 
     async updatePRCheckNoPipelinesTriggered(octokit: InstanceType<typeof ProbotOctokit>, pull_request: {
-        number: number,
+        number: number | null,
         head: { sha: string },
         base: {
             repo: {
@@ -200,8 +218,8 @@ export class GhaChecks {
         checkName: string,
         checkRunUrl: string,
         hookType: "onBranchMerge" | "onPullRequest" | "onPullRequestClose" | "onSlashCommand"
-    }) {
-        this.log.info(`Update ${prCheck.checkName} check for ${pull_request.base.repo.owner.login}/${pull_request.base.repo.name}#${pull_request.number}`);
+    }, summary?: string) {
+        this.log.info(`Update ${prCheck.checkName} check for ${pull_request.base.repo.owner.login}/${pull_request.base.repo.name}#${this.targetLabel(pull_request.number, pull_request.head.sha, "")}`);
         const params: RestEndpointMethodTypes["checks"]["update"]["parameters"] = {
             owner: pull_request.base.repo.owner.login,
             repo: pull_request.base.repo.name,
@@ -211,21 +229,21 @@ export class GhaChecks {
             completed_at: new Date().toISOString(),
             output: {
                 title: "No workflows to run",
-                summary: `No workflows to run for hook ${prCheck.hookType}`
+                summary: summary ?? `No workflows to run for hook ${prCheck.hookType}`
             }
         };
         try {
             const resp = await octokit.rest.checks.update(params);
             const checkRunId = resp.data.id;
-            this.log.info(`${prCheck.checkName} check with id ${checkRunId} for PR #${pull_request.number} created`);
+            this.log.info(`${prCheck.checkName} check with id ${checkRunId} for ${this.targetLabel(pull_request.number, pull_request.head.sha)} created`);
         } catch (error) {
-            this.log.error(error, `Failed to create ${prCheck.checkName} check for PR #${pull_request.number}`);
+            this.log.error(error, `Failed to create ${prCheck.checkName} check for ${this.targetLabel(pull_request.number, pull_request.head.sha)}`);
         }
         return prCheck.checkRunUrl;
     }
 
     async updatePRCheckWithAnnotations(octokit: InstanceType<typeof ProbotOctokit>, pull_request: {
-        number: number;
+        number: number | null;
         head: { sha: string };
         base: { repo: { name: string; owner: { login: string } } }
     }, prCheck: { checkRunId: number; checkName: string, checkRunUrl: string }, annotationsForCheck: {
@@ -235,7 +253,7 @@ export class GhaChecks {
         start_line: number;
         end_line: number
     }[]) {
-        this.log.info(`Update  ${prCheck.checkName} check for ${pull_request.base.repo.owner.login}/${pull_request.base.repo.name}#${pull_request.number}`);
+        this.log.info(`Update  ${prCheck.checkName} check for ${pull_request.base.repo.owner.login}/${pull_request.base.repo.name}#${this.targetLabel(pull_request.number, pull_request.head.sha, "")}`);
         const params: RestEndpointMethodTypes["checks"]["update"]["parameters"] = {
             owner: pull_request.base.repo.owner.login,
             repo: pull_request.base.repo.name,
@@ -252,15 +270,15 @@ export class GhaChecks {
         try {
             const resp = await octokit.rest.checks.update(params);
             const checkRunId = resp.data.id;
-            this.log.info(`${prCheck.checkName} check with id ${checkRunId} for PR #${pull_request.number} created`);
+            this.log.info(`${prCheck.checkName} check with id ${checkRunId} for ${this.targetLabel(pull_request.number, pull_request.head.sha)} created`);
         } catch (error) {
-            this.log.error(error, `Failed to create ${prCheck.checkName} check for PR #${pull_request.number}`);
+            this.log.error(error, `Failed to create ${prCheck.checkName} check for ${this.targetLabel(pull_request.number, pull_request.head.sha)}`);
         }
         return prCheck.checkRunUrl;
     }
 
     async updatePRCheckForAllErroredPipelines(octokit: InstanceType<typeof ProbotOctokit>, pull_request: {
-        number: number;
+        number: number | null;
         head: { sha: string };
         base: { repo: { name: string; owner: { login: string } } }
     }, prCheck: {
@@ -269,7 +287,7 @@ export class GhaChecks {
         checkRunUrl: string,
         hookType: "onBranchMerge" | "onPullRequest" | "onPullRequestClose" | "onSlashCommand"
     }, erroredWorkflows: TriggeredWorkflow[]) {
-        this.log.info(`Update ${prCheck.checkName} check for ${pull_request.base.repo.owner.login}/${pull_request.base.repo.name}#${pull_request.number}`);
+        this.log.info(`Update ${prCheck.checkName} check for ${pull_request.base.repo.owner.login}/${pull_request.base.repo.name}#${this.targetLabel(pull_request.number, pull_request.head.sha, "")}`);
         let summary = "❌Errored workflows:\n"
         for (const triggeredWorkflow of erroredWorkflows) {
             summary += `## ${triggeredWorkflow.name}\n` +
@@ -308,22 +326,22 @@ export class GhaChecks {
         try {
             const resp = await octokit.rest.checks.update(params);
             const checkRunId = resp.data.id;
-            this.log.info(`${prCheck.checkName} check with id ${checkRunId} for PR #${pull_request.number} created`);
+            this.log.info(`${prCheck.checkName} check with id ${checkRunId} for ${this.targetLabel(pull_request.number, pull_request.head.sha)} created`);
             await gha_workflow_runs(db).update({
-                pr_number: pull_request.number,
+                ...(pull_request.number !== null ? {pr_number: pull_request.number} : {}),
                 pr_check_id: checkRunId,
                 hook: prCheck.hookType
             }, {
                 pr_conclusion: "failure"
             });
         } catch (error) {
-            this.log.error(error, `Failed to create ${prCheck.checkName} check for PR #${pull_request.number}`);
+            this.log.error(error, `Failed to create ${prCheck.checkName} check for ${this.targetLabel(pull_request.number, pull_request.head.sha)}`);
         }
         return prCheck.checkRunUrl;
     }
 
     async updatePRCheckForTriggeredPipelines(octokit: InstanceType<typeof ProbotOctokit>, pull_request: {
-        number: number,
+        number: number | null,
         head: { sha: string },
         base: {
             repo: {
@@ -337,9 +355,9 @@ export class GhaChecks {
         checkRunUrl: string,
         hookType: "onBranchMerge" | "onPullRequest" | "onPullRequestClose" | "onSlashCommand"
     }) {
-        this.log.info(`Update ${prCheck.checkName} check for ${pull_request.base.repo.owner.login}/${pull_request.base.repo.name}#${pull_request.number}`);
+        this.log.info(`Update ${prCheck.checkName} check for ${pull_request.base.repo.owner.login}/${pull_request.base.repo.name}#${this.targetLabel(pull_request.number, pull_request.head.sha, "")}`);
         const workflowRuns = await gha_workflow_runs(db).find({
-            pr_number: pull_request.number,
+            ...(pull_request.number !== null ? {pr_number: pull_request.number} : {}),
             pr_check_id: prCheck.checkRunId,
             hook: prCheck.hookType
         }).all();
@@ -358,9 +376,9 @@ export class GhaChecks {
         try {
             const resp = await octokit.rest.checks.update(params);
             const checkRunId = resp.data.id;
-            this.log.info(`Updated ${prCheck.checkName} check with id ${checkRunId} for PR #${pull_request.number} in progress`);
+            this.log.info(`Updated ${prCheck.checkName} check with id ${checkRunId} for ${this.targetLabel(pull_request.number, pull_request.head.sha)} in progress`);
         } catch (error) {
-            this.log.error(error, `Failed to create ${prCheck.checkName} check for PR #${pull_request.number}`);
+            this.log.error(error, `Failed to create ${prCheck.checkName} check for ${this.targetLabel(pull_request.number, pull_request.head.sha)}`);
         }
         return prCheck.checkRunUrl;
     }
@@ -552,9 +570,8 @@ export class GhaChecks {
             this.log.warn(`Workflow run ${workflowJob.name} is not exist in db`);
         } else {
             const allPRWorkflowRuns = await gha_workflow_runs(db).find({
-                pr_number: workflowRun.pr_number,
-                hook: workflowRun.hook,
                 pr_check_id: workflowRun.pr_check_id,
+                hook: workflowRun.hook,
             }).all();
             const summary = await this.formatGHCheckSummaryAll(octokit, payload.repository.owner.login, payload.repository.name, allPRWorkflowRuns, "in_progress");
             const params: RestEndpointMethodTypes["checks"]["update"]["parameters"] = {
@@ -568,11 +585,12 @@ export class GhaChecks {
                 },
                 actions: this.getAvailableActions()
             };
+            const checkName = this.hookToCheckName(workflowRun.hook, workflowRun.trigger_event as TriggerEvent);
             try {
                 await octokit.rest.checks.update(params);
-                this.log.info(`Updating pr-status check with id ${workflowRun.pr_check_id} for PR #${workflowRun.pr_number}` + " in progress");
+                this.log.info(`Updating ${checkName} check with id ${workflowRun.pr_check_id} for ${this.targetLabel(workflowRun.pr_number, workflowRun.head_sha)} in progress`);
             } catch (error) {
-                this.log.error(error, `Failed to update pr-status check with id ${workflowRun.pr_check_id} for PR #${workflowRun.pr_number} in progress`);
+                this.log.error(error, `Failed to update ${checkName} check with id ${workflowRun.pr_check_id} for ${this.targetLabel(workflowRun.pr_number, workflowRun.head_sha)} in progress`);
             }
         }
     }
@@ -703,24 +721,20 @@ export class GhaChecks {
         }
         const prNumber = workflowRun.pr_number;
         const prCheckId = workflowRun.pr_check_id;
-        if (prNumber === null) {
-            this.log.warn(`Workflow run ${workflowJob.name} does not have pr_number`);
-            return;
-        }
+        const prLabel = prNumber === null ? `push ${workflowRun.head_sha}` : `pr #${prNumber}`;
         if (prCheckId === null) {
             this.log.warn(`Workflow run ${workflowJob.name} does not have pr_check_id`);
             return;
         }
         const allPRWorkflowRuns = await gha_workflow_runs(db).find({
-            pr_number: prNumber,
             pr_check_id: prCheckId,
         }).all();
         if (allPRWorkflowRuns.length === 0) {
-            this.log.warn(`No workflow runs for ${payload.repository.full_name} pr #${prNumber} found with pr_check_id ${prCheckId} and pr_status_conclusion is null in db`);
+            this.log.warn(`No workflow runs for ${payload.repository.full_name} ${prLabel} found with pr_check_id ${prCheckId} and pr_status_conclusion is null in db`);
         } else {
             const finished = allPRWorkflowRuns.every((run) => run.status === "completed");
             if (finished) {
-                this.log.info("All jobs finished for pr #" + prNumber);
+                this.log.info("All jobs finished for " + prLabel);
                 const conclusion = this.getConclusion(allPRWorkflowRuns);
                 const actions = this.getAvailableActions(conclusion);
                 const owner = payload.repository.owner.login;
@@ -744,24 +758,28 @@ export class GhaChecks {
                     },
                     actions: actions
                 };
+                const checkName = this.hookToCheckName(allPRWorkflowRuns[0].hook, allPRWorkflowRuns[0].trigger_event as TriggerEvent);
                 try {
                     await octokit.rest.checks.update(params);
-                    this.log.info(`Updating pr-status check with id ${prCheckId} for PR #${prNumber}` + " completed");
+                    this.log.info(`Updating ${checkName} check with id ${prCheckId} for ${prLabel} completed`);
                     await gha_workflow_runs(db).update({pr_check_id: prCheckId}, {
                         pr_conclusion: conclusion,
                     });
                     await this.createPRCommentWithCheckUrlAfterMergeIfFailed(octokit, owner, repo, prNumber, allPRWorkflowRuns[0], conclusion, summary);
                 } catch (error) {
-                    this.log.error(error, "Failed to update pr-status check with id " + prCheckId + " for PR #" + prNumber + "as completed");
+                    this.log.error(error, `Failed to update ${checkName} check with id ${prCheckId} for ${prLabel} as completed`);
                 }
             } else {
-                this.log.info("Some jobs not finished for pr #" + prNumber);
+                this.log.info("Some jobs not finished for " + prLabel);
             }
         }
     }
 
-    private async createPRCommentWithCheckUrlAfterMergeIfFailed(octokit: InstanceType<typeof ProbotOctokit>, owner: string, repo: string, prNumber: number, prWorkflowRuns: GhaWorkflowRuns, conclusion: string, summary: string) {
+    private async createPRCommentWithCheckUrlAfterMergeIfFailed(octokit: InstanceType<typeof ProbotOctokit>, owner: string, repo: string, prNumber: number | null, prWorkflowRuns: GhaWorkflowRuns, conclusion: string, summary: string) {
         if (conclusion === "success") {
+            return;
+        }
+        if (prWorkflowRuns.trigger_event === "push" || prNumber == null) {
             return;
         }
         if (prWorkflowRuns.hook !== "onBranchMerge") {
@@ -886,8 +904,8 @@ export class GhaChecks {
     }
 
     private async reCreatePrCheck(prRelatedWorkflowRun: GhaWorkflowRuns, octokit: InstanceType<typeof ProbotOctokit>, pr_check_id: number, owner: string, repo: string) {
-        const checkName = this.hookToCheckName(prRelatedWorkflowRun.hook);
-        this.log.info(`Re-creating ${checkName} check for ${owner}/${repo}#${prRelatedWorkflowRun.pr_number}`);
+        const checkName = this.hookToCheckName(prRelatedWorkflowRun.hook, prRelatedWorkflowRun.trigger_event as TriggerEvent);
+        this.log.info(`Re-creating ${checkName} check for ${owner}/${repo}#${prRelatedWorkflowRun.pr_number ?? prRelatedWorkflowRun.head_sha}`);
         const sha = prRelatedWorkflowRun.hook === "onBranchMerge" ? prRelatedWorkflowRun.merge_commit_sha : prRelatedWorkflowRun.head_sha;
         const params: RestEndpointMethodTypes["checks"]["create"]["parameters"] = {
             owner: owner,
@@ -905,13 +923,13 @@ export class GhaChecks {
         try {
             const resp = await octokit.rest.checks.create(params);
             const newPRcheckRunId = resp.data.id;
-            this.log.info(`${checkName} check with id ${newPRcheckRunId} for PR #${prRelatedWorkflowRun.pr_number} created`);
+            this.log.info(`${checkName} check with id ${newPRcheckRunId} for ${this.targetLabel(prRelatedWorkflowRun.pr_number, prRelatedWorkflowRun.head_sha)} created`);
             await gha_workflow_runs(db).update({pr_check_id: pr_check_id}, {
                 pr_check_id: newPRcheckRunId,
                 pr_conclusion: null
             });
         } catch (error) {
-            this.log.error(error, `Failed to create ${checkName} check for PR #${prRelatedWorkflowRun.pr_number}`);
+            this.log.error(error, `Failed to create ${checkName} check for ${this.targetLabel(prRelatedWorkflowRun.pr_number, prRelatedWorkflowRun.head_sha)}`);
         }
     }
 
@@ -928,9 +946,9 @@ export class GhaChecks {
                     run_id: Number(workflowRun.workflow_run_id)
                 };
                 await octokit.rest.actions.reRunWorkflow(params);
-                this.log.info(`Re-run workflow ${workflowRun.pipeline_run_name} with id ${workflowRun.workflow_run_id} for PR #${workflowRun.pr_number} created`);
+                this.log.info(`Re-run workflow ${workflowRun.pipeline_run_name} with id ${workflowRun.workflow_run_id} for ${this.targetLabel(workflowRun.pr_number, workflowRun.head_sha)} created`);
             } catch (error) {
-                this.log.error(error, `Failed to re-run workflow ${workflowRun.pipeline_run_name} with id ${workflowRun.workflow_run_id} for PR #${workflowRun.pr_number}`);
+                this.log.error(error, `Failed to re-run workflow ${workflowRun.pipeline_run_name} with id ${workflowRun.workflow_run_id} for ${this.targetLabel(workflowRun.pr_number, workflowRun.head_sha)}`);
             }
         }
     }

@@ -97,6 +97,20 @@
         "typeName": "TEXT"
       },
       {
+        "name": "direct_push_message_matchers",
+        "isNullable": true,
+        "hasDefault": false,
+        "typeId": 1009,
+        "typeName": "TEXT[]"
+      },
+      {
+        "name": "direct_push_pushers",
+        "isNullable": true,
+        "hasDefault": false,
+        "typeId": 1009,
+        "typeName": "TEXT[]"
+      },
+      {
         "name": "file_changes_matcher",
         "isNullable": false,
         "hasDefault": false,
@@ -186,6 +200,13 @@
     "name": "gha_workflow_runs",
     "columns": [
       {
+        "name": "branch",
+        "isNullable": true,
+        "hasDefault": false,
+        "typeId": 25,
+        "typeName": "TEXT"
+      },
+      {
         "name": "check_run_id",
         "isNullable": true,
         "hasDefault": false,
@@ -257,7 +278,7 @@
       },
       {
         "name": "pr_number",
-        "isNullable": false,
+        "isNullable": true,
         "hasDefault": false,
         "typeId": 23,
         "typeName": "INTEGER"
@@ -273,6 +294,13 @@
         "name": "status",
         "isNullable": true,
         "hasDefault": false,
+        "typeId": 25,
+        "typeName": "TEXT"
+      },
+      {
+        "name": "trigger_event",
+        "isNullable": false,
+        "hasDefault": true,
         "typeId": 25,
         "typeName": "TEXT"
       },

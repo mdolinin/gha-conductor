@@ -185,6 +185,109 @@ jobs:
         run: ${{ env.COMMAND }}
 ```
 
+## Direct pushes
+
+`onBranchMerge` hooks can also run when automation pushes straight to a branch without a pull request
+(for example a bot that bumps a version file). This is opt-in per hook through a `directPush` block inside
+`triggerConditions`. Hooks without `directPush` never fire on pushes. The check created for these runs is `push-status`.
+
+```yaml
+onBranchMerge:
+  - name: deploy
+    pipelineRef:
+      name: common-job
+    pipelineRunValues:
+      params:
+        COMMAND: make deploy
+    triggerConditions:
+      destinationBranchMatchesAny: ["main"]
+      fileChangesMatchAny:
+        - "apps/example-app/deploy/values.yaml"
+      directPush:
+        pusherIsAny: ["release-bot"]    # required, non-empty
+        commitMessageContainsAny:       # optional
+          - "promote example-app"
+```
+
+A hook fires on a push when **all** of the following hold:
+
+- the pushed branch matches `destinationBranchMatchesAny` (same matching as for PR merges)
+- at least one changed file matches `fileChangesMatchAny` (same matching as above)
+- `sender.login` of the push is in `pusherIsAny` (exact, case-sensitive; logins of GitHub Apps include the `[bot]` suffix)
+- `commitMessageContainsAny` is absent, or some commit message in the push contains one of the entries (case-sensitive substring, no regex)
+
+`pusherIsAny` is required. `commitMessageContainsAny` entries must be at least 3 characters long. `directPush` is allowed only under `onBranchMerge`.
+An invalid `directPush` is reported as an annotation on the PR check. When hooks are loaded without PR validation (on a push, or with the `gha-conductor:load` label), an invalid `directPush` is ignored with a warning: the hook is still stored and still fires on PR merges, but never on pushes.
+
+Behavior to be aware of:
+
+- Whether a push is allowed is decided from the hook config as it was **before** the push.
+  A change made in a direct push, such as adding a pusher or widening the files, takes effect from the next push.
+  The workflow file extension is read before the hooks are reloaded, from the cached app config; when that cache is cold, it comes from the default branch.
+- The cached hooks must not be newer than the push's `before` sha. Each cached hook records the sha it was loaded at, and the push triggers it only if `before` is that sha or ahead of it.
+  Hooks loaded at the pushed sha itself, at a sha `before` is behind or diverged from, or whose comparison fails (fail closed) are skipped. Hooks cached before this sha was recorded are used, with a warning.
+- If reloading the hooks for a push fails, that push triggers nothing (fails closed).
+- Pushes to branches whose hooks are not cached yet trigger nothing.
+- A hook runs at most once per merge commit sha, whichever of the PR merge path and the push path handles it first.
+  This relies on the pushed sha being equal to the PR's `merge_commit_sha`, which holds for merges, squashes and rebases created by GitHub.
+  If the push path comes second, `push-status` says "Already triggered by the pull request merge; see pr-merge."
+  If the PR path comes second, `pr-merge` says "Already triggered by a direct push of this commit; see push-status."
+- A push that is a merge of a pull request into that branch is left to the PR merge path. A push counts as a PR merge when GitHub reports a merged PR for the pushed commit with `merge_commit_sha` equal to the pushed sha and `base.ref` equal to the branch. If that lookup fails with an API error, nothing triggers for that push (fails closed).
+  That lookup can lag right after a merge, so when the push changes the hooks file of a hook that could fire, it is repeated up to 3 more times, 3 seconds apart, before the push is handled as a direct push.
+- Pushes that create a branch, tag pushes, and branch deletes never trigger. A new branch has no config from before the push.
+- The `push-status` check is created only when at least one hook matches.
+- For pushes of 20 or more commits, and for force pushes that are not new branches, changed files come from the compare API.
+  GitHub documents up to 300 changed files and up to 250 commits per comparison. The file list comes from the first page only, and a warning is logged when it reaches 300.
+- A failed-run PR comment is not posted for push runs, because there is no PR.
+
+### Variables passed to pipelines
+
+Push runs use the same variable names as PR runs, so existing shared pipelines work unchanged.
+
+| Key                                                                    | Value on push                                              |
+|------------------------------------------------------------------------|------------------------------------------------------------|
+| `PR_HEAD_REF`, `PR_BASE_REF`                                           | pushed branch                                              |
+| `PR_HEAD_SHA`, `PR_MERGE_SHA`                                          | sha after the push                                         |
+| `PR_BASE_SHA`                                                          | sha before the push (all zeros on a new branch)            |
+| `PR_NUMBER`                                                            | `""` (empty string)                                        |
+| `PR_ACTION`                                                            | `"push"`                                                   |
+| `TRIGGER_EVENT`                                                        | `"push"` (`"pull_request"` on PR merge runs)               |
+| `PUSH_BEFORE_SHA`, `PUSH_AFTER_SHA`, `PUSH_BRANCH`, `PUSH_PUSHER`, `PUSH_FORCED` | from the push payload (`PUSH_FORCED` is `"true"` or `"false"`) |
+| `CONCURRENCY_KEY`                                                      | `<teamNamespace>-<moduleName>-<hook name>-<branch>` (also set on PR merge runs)  |
+
+`TRIGGER_EVENT` and `CONCURRENCY_KEY` are set only for `onBranchMerge` runs. Pipeline `params` can override `CONCURRENCY_KEY`.
+Pipelines that comment on `PR_NUMBER` must guard on `PR_NUMBER != ''`.
+
+### Concurrency
+
+gha-conductor does not serialize runs. Pipelines used with `directPush` should declare:
+
+```yaml
+concurrency:
+  group: ${{ fromJSON(inputs.SERIALIZED_VARIABLES).CONCURRENCY_KEY || github.run_id }}
+  cancel-in-progress: false
+```
+
+GitHub then runs one at a time per key and keeps only the newest pending run ("latest wins").
+A replaced pending run shows as cancelled in its per-workflow check.
+
+### Loop safety
+
+Pipelines often push back to the same branch as the same account (version bumps, write-backs).
+Scope the hook so it does not match the commit its own pipeline writes: `fileChangesMatchAny` (and optionally `commitMessageContainsAny`)
+must not match the files or message of that commit. For example, a pipeline that promotes `apps/example-app/deploy/values.yaml`
+and then writes `apps/example-app/CHANGELOG.md` back as `release-bot` is safe, as long as the hook only lists `deploy/values.yaml`.
+A hook with `fileChangesMatchAny: ["apps/example-app/**"]` would retrigger itself.
+
+### Security notes
+
+- Only `sender.login` counts. Commit author and committer fields are never used.
+- Use a distinct identity per kind of automation (for example one GitHub App per agent class, pushing as `name[bot]`),
+  so `pusherIsAny` can allow them separately. A single shared account makes it mean "any automation".
+- Commit message markers match any commit in the push, so treat pusher and files as the real gate and markers only as a narrowing filter.
+- `directPush` does not change who can push. Branch protection and bypass lists still decide that.
+- Direct pushes skip PR-time checks such as `pr-status`. If you rely on those for these paths, move the validation into the pipeline.
+
 ## Usage
 
 * Install the app on your GitHub account or organization
@@ -313,6 +416,23 @@ docker run -e APP_ID=<app-id> -e PRIVATE_KEY=<pem-value> -e WEBHOOK_SECRET=<secr
     ```
 7. Update the webhook URL in the GitHub App settings to point to your server
 8. (Optional) Update branch protection rules to require successful `pr-status` check before merging
+
+### Upgrading
+
+The container does not apply migrations on start. Before rolling out a new image, apply the migrations of that
+version to the database (they are idempotent):
+
+```sh
+export DATABASE_URL=<your-database-url>
+yarn db:migrate
+```
+
+Migrations are written so the previous version keeps working against the migrated schema, so migrate first, then deploy.
+
+- **v1.24.0 (direct pushes)** adds migration `0006`. Without it the new version fails to record PR merge and push runs.
+  It builds an index on `gha_workflow_runs`, which blocks writes to that table while it runs (seconds on typical sizes).
+  If you roll back to an earlier version, runs started by a direct push have no PR number and their `push-status` check
+  may not be updated by the older version; PR runs are unaffected.
 
 ## Contributing
 

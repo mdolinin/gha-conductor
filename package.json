@@ -16,6 +16,7 @@
     "start": "tsc && probot run ./lib/index.js",
     "bot:start": "node ./lib/main.js",
     "test": "vitest",
+    "test:integration": "vitest run --config vitest.integration.config.ts",
     "generate": "node scripts/generate.js",
     "db:migrate": "dotenv -- cross-var pg-migrations apply --directory migrations --database %DATABASE_URL%",
     "db:generate": "dotenv -- cross-var npx @databases/pg-schema-cli --database %DATABASE_URL% --directory ./src/__generated__",

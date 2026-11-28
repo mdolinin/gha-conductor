@@ -656,7 +656,6 @@ describe('gha_checks', () => {
             workflow_run_id: workflowJobInProgressPayload.workflow_job.run_id
         });
         expect(findMock).toHaveBeenCalledWith({
-            pr_number: 1,
             hook: 'onPullRequest',
             pr_check_id: 3,
         });
@@ -676,6 +675,27 @@ describe('gha_checks', () => {
             ]
         });
         expect(updateMock).not.toHaveBeenCalled();
+        expect(logMock.info).toHaveBeenCalledWith(expect.stringMatching(/^Updating pr-status check with id 3 for .* in progress$/));
+    });
+
+    it('logs the push-status check name when a direct push run is in progress', async () => {
+        findOneMock.mockImplementation((query: any) => ({
+            ...defaultFindOne(query), hook: 'onBranchMerge', trigger_event: 'push', pr_number: null,
+        }));
+        try {
+            const octokit = {
+                rest: {
+                    checks: {update: vi.fn().mockResolvedValue({data: {id: 2}, status: 200})},
+                    actions: {downloadJobLogsForWorkflowRun: vi.fn().mockResolvedValue({data: 'logs', status: 200})},
+                }
+            }
+            // @ts-ignore
+            await checks.updatePRStatusCheckInProgress(octokit, workflowJobInProgressPayload);
+            const lines = logMock.info.mock.calls.map(c => String(c[0])).filter(l => l.startsWith("Updating"));
+            expect(lines).toEqual([expect.stringMatching(/^Updating push-status check with id 3 for push 1234567890 in progress$/)]);
+        } finally {
+            findOneMock.mockImplementation(defaultFindOne);
+        }
     });
 
     it('should update pr-status check, when workflow run completed', async () => {
@@ -715,7 +735,6 @@ describe('gha_checks', () => {
         });
         expect(findMock).toHaveBeenCalledWith({
             pr_check_id: 3,
-            pr_number: 1,
         });
         expect(findAllMock).toHaveBeenCalled();
         expect(updateCheckMock).toHaveBeenCalledWith({
@@ -805,7 +824,6 @@ describe('gha_checks', () => {
         });
         expect(findMock).toHaveBeenCalledWith({
             pr_check_id: 3,
-            pr_number: 1,
         });
         expect(findAllMock).toHaveBeenCalled();
         findAllMock = findAllSuccess;
@@ -1442,6 +1460,144 @@ describe('gha_checks', () => {
             await checks.updateWorkflowRunCheckInProgress(octokit, payload);
             expect(logMock.error).not.toHaveBeenCalled();
             expect(updateCheckMock).toHaveBeenCalledWith(expect.objectContaining({check_run_id: earlierRun.check_run_id}));
+        });
+    });
+    describe('push-status', () => {
+        const pushTarget = {
+            number: null,
+            head: {sha: 'abc123'},
+            base: {repo: {name: 'mono-repo-example', owner: {login: 'mdolinin'}}},
+        };
+
+        it('createPRCheck for push names check push-status on merge sha', async () => {
+            const createCheckMock = vi.fn().mockResolvedValue({data: {id: 77}});
+            const octokit = {rest: {checks: {create: createCheckMock}}};
+            // @ts-ignore
+            const checkRun = await checks.createPRCheck(octokit, pushTarget, 'onBranchMerge', 'abc123', 'push');
+            expect(createCheckMock).toHaveBeenCalledWith(expect.objectContaining({
+                name: 'push-status',
+                head_sha: 'abc123',
+            }));
+            expect(checkRun.checkName).toBe(PRCheckName.PushStatus);
+            expect(checkRun.checkRunUrl).toBe('https://github.com/mdolinin/mono-repo-example/runs/77');
+            expect(checkRun.checkRunUrl).not.toContain('/pull/');
+        });
+
+        it('createPRCheck logs the same target label when creating and after creating or failing', async () => {
+            const target = {...pushTarget, head: {sha: 'head456'}};
+            for (const create of [vi.fn().mockResolvedValue({data: {id: 77}}), vi.fn().mockRejectedValue(new Error('boom'))]) {
+                logMock.info.mockClear();
+                logMock.error.mockClear();
+                // @ts-ignore
+                await checks.createPRCheck({rest: {checks: {create}}}, target, 'onBranchMerge', 'abc123', 'push');
+                const lines = [...logMock.info.mock.calls.map(c => String(c[0])), ...logMock.error.mock.calls.map(c => String(c[1]))];
+                expect(lines).toHaveLength(2);
+                for (const line of lines) {
+                    expect(line).toContain('push abc123');
+                    expect(line).not.toContain('head456');
+                }
+            }
+        });
+
+        it('createPRCheck for push without a created check falls back to commits url', async () => {
+            const createCheckMock = vi.fn().mockRejectedValue(new Error('boom'));
+            const octokit = {rest: {checks: {create: createCheckMock}}};
+            // @ts-ignore
+            const checkRun = await checks.createPRCheck(octokit, pushTarget, 'onBranchMerge', 'abc123', 'push');
+            expect(checkRun.checkRunUrl).toBe('https://github.com/mdolinin/mono-repo-example/commits');
+        });
+
+        it('updatePRStatusCheckCompleted completes push run without PR comment', async () => {
+            findOneMock.mockImplementation((query: any) => ({
+                ...defaultFindOne(query), pr_number: null, trigger_event: 'push', hook: 'onBranchMerge',
+            }));
+            findFirstMock.mockImplementation((query) => findOneMock(query));
+            findAllMock = vi.fn().mockImplementation(() => [{
+                id: 1, name: 'gha-checks-1234567890', head_sha: 'abc123', merge_commit_sha: 'abc123',
+                pipeline_run_name: 'gha-checks-1234567890', workflow_run_inputs: {}, pr_number: null,
+                trigger_event: 'push', hook: 'onBranchMerge', status: 'completed', pr_check_id: 3,
+                conclusion: 'failure', workflow_run_id: 5, check_run_id: 6, repo_full_name: 'test/repo'
+            }]);
+            try {
+                const updateCheckMock = vi.fn().mockResolvedValue({data: {id: 3}});
+                const createCommentMock = vi.fn();
+                const octokit = {
+                    rest: {
+                        checks: {update: updateCheckMock},
+                        issues: {createComment: createCommentMock},
+                        actions: {downloadJobLogsForWorkflowRun: vi.fn().mockResolvedValue({data: 'logs', status: 200})},
+                    }
+                };
+                // @ts-ignore
+                await checks.updatePRStatusCheckCompleted(octokit, workflowJobCompletedPayload);
+                expect(findMock).toHaveBeenCalledWith({pr_check_id: 3});
+                expect(updateCheckMock).toHaveBeenCalledWith(expect.objectContaining({
+                    check_run_id: 3, status: 'completed', conclusion: 'failure',
+                }));
+                expect(createCommentMock).not.toHaveBeenCalled();
+            } finally {
+                findAllMock = findAllSuccess;
+                findOneMock.mockImplementation(defaultFindOne);
+            }
+        });
+
+        it('reCreatePrCheck for push run recreates push-status on merge sha', async () => {
+            const pushRun = {
+                id: 1, name: 'n', head_sha: 'abc123', merge_commit_sha: 'abc123', pipeline_run_name: 'p',
+                workflow_run_inputs: {}, pr_number: null, trigger_event: 'push', hook: 'onBranchMerge',
+                status: 'completed', pr_check_id: 4, conclusion: 'failure', pr_conclusion: 'failure',
+                workflow_run_id: 5, check_run_id: 6, repo_full_name: 'test/repo'
+            };
+            findAllMock = vi.fn().mockImplementation(() => [pushRun]);
+            try {
+                const createCheckMock = vi.fn().mockResolvedValue({data: {id: 99}});
+                const octokit = {
+                    rest: {
+                        checks: {create: createCheckMock},
+                        actions: {reRunWorkflow: vi.fn().mockResolvedValue({status: 201})},
+                    }
+                };
+                const reRunPayload: ReRunPayload = {
+                    check_run_id: 4, owner: 'mdolinin', repo: 'mono-repo-example',
+                    requested_action_identifier: PRCheckAction.ReRun,
+                };
+                // @ts-ignore
+                await checks.triggerReRunPRCheck(octokit, reRunPayload);
+                expect(createCheckMock).toHaveBeenCalledWith(expect.objectContaining({
+                    name: 'push-status', head_sha: 'abc123', status: 'queued',
+                }));
+                expect(updateMock).toHaveBeenCalledWith({pr_check_id: 4}, {pr_check_id: 99, pr_conclusion: null});
+            } finally {
+                findAllMock = findAllSuccess;
+            }
+        });
+
+        it('errored workflow check for push has runs URL', async () => {
+            const createCheckMock = vi.fn().mockResolvedValue({data: {id: 55, status: 'completed'}});
+            const octokit = {rest: {checks: {create: createCheckMock}}};
+            const erroredWorkflow: TriggeredWorkflow = {
+                name: 'namespace1-module1-hook1-abc123',
+                inputs: {PIPELINE_NAME: 'namespace1-module1-hook1'},
+                error: 'ref is not exist'
+            };
+            // @ts-ignore
+            await checks.createWorkflowRunCheckErrored(octokit, pushTarget, 'onBranchMerge', 'abc123', erroredWorkflow);
+            expect(createCheckMock).toHaveBeenCalledWith(expect.objectContaining({head_sha: 'abc123'}));
+            expect(updateMock).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+                check_run_id: 55,
+                workflow_run_url: 'https://github.com/mdolinin/mono-repo-example/runs/55',
+            }));
+        });
+
+        it('updatePRCheckNoPipelinesTriggered uses the summary override', async () => {
+            const updateCheckMock = vi.fn().mockResolvedValue({data: {id: 3}});
+            const octokit = {rest: {checks: {update: updateCheckMock}}};
+            const prCheck = {checkRunId: 3, checkName: 'push-status', checkRunUrl: 'u', hookType: 'onBranchMerge'};
+            // @ts-ignore
+            await checks.updatePRCheckNoPipelinesTriggered(octokit, pushTarget, prCheck, 'custom summary');
+            expect(updateCheckMock).toHaveBeenCalledWith(expect.objectContaining({
+                output: {title: 'No workflows to run', summary: 'custom summary'},
+            }));
         });
     });
 });

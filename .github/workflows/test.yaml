@@ -1,6 +1,9 @@
 name: Test
 on: [push, pull_request]
 
+permissions:
+  contents: read # for checkout
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -16,3 +19,32 @@ jobs:
         run: yarn install --immutable
       - name: Run tests
         run: yarn test
+  integration:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: gha_conductor_it
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Use Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+      - name: Enable corepack
+        run: corepack enable
+      - name: Install dependencies
+        run: yarn install --immutable
+      - name: Run integration tests
+        run: yarn test:integration
+        env:
+          INTEGRATION_DATABASE_URL: postgres://postgres:postgres@localhost:5432/gha_conductor_it

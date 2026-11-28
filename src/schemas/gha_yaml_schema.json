@@ -314,7 +314,8 @@
                                                 }
                                             ]
                                         }
-                                    }
+                                    },
+                                    "directPush": false
                                 },
                                 "additionalProperties": true
                             }
@@ -550,6 +551,60 @@
                                                 }
                                             ]
                                         }
+                                    },
+                                    "directPush": {
+                                        "$id": "#/properties/onBranchMerge/items/anyOf/0/properties/triggerConditions/properties/directPush",
+                                        "type": "object",
+                                        "title": "The directPush schema",
+                                        "description": "Opt in to firing this hook on direct pushes (not only PR merges). The pusher is matched against the webhook sender.login only, never commit author or committer.",
+                                        "examples": [
+                                            {
+                                                "pusherIsAny": [
+                                                    "release-bot[bot]"
+                                                ],
+                                                "commitMessageContainsAny": [
+                                                    "[release]"
+                                                ]
+                                            }
+                                        ],
+                                        "required": [
+                                            "pusherIsAny"
+                                        ],
+                                        "additionalProperties": false,
+                                        "properties": {
+                                            "pusherIsAny": {
+                                                "$id": "#/properties/onBranchMerge/items/anyOf/0/properties/triggerConditions/properties/directPush/properties/pusherIsAny",
+                                                "type": "array",
+                                                "title": "The pusherIsAny schema",
+                                                "description": "Logins (sender.login, exact and case-sensitive) allowed to trigger this hook by direct push.",
+                                                "minItems": 1,
+                                                "examples": [
+                                                    [
+                                                        "release-bot[bot]"
+                                                    ]
+                                                ],
+                                                "items": {
+                                                    "type": "string",
+                                                    "minLength": 1
+                                                }
+                                            },
+                                            "commitMessageContainsAny": {
+                                                "$id": "#/properties/onBranchMerge/items/anyOf/0/properties/triggerConditions/properties/directPush/properties/commitMessageContainsAny",
+                                                "type": "array",
+                                                "title": "The commitMessageContainsAny schema",
+                                                "description": "Optional substrings; at least one commit message in the push must contain one of these.",
+                                                "minItems": 1,
+                                                "examples": [
+                                                    [
+                                                        "[release]"
+                                                    ]
+                                                ],
+                                                "items": {
+                                                    "type": "string",
+                                                    "minLength": 3
+                                                }
+                                            }
+                                        }
                                     }
                                 },
                                 "additionalProperties": true
@@ -662,7 +717,7 @@
                                         "$id": "#/properties/onPullRequestClose/items/anyOf/0/properties/pipelineRef/properties/ref",
                                         "type": "string",
                                         "title": "The ref schema",
-                                        "description":"branch name for GHA workflow if different from default",
+                                        "description": "branch name for GHA workflow if different from default",
                                         "default": "",
                                         "examples": [
                                             "master",
@@ -748,7 +803,8 @@
                                                 }
                                             ]
                                         }
-                                    }
+                                    },
+                                    "directPush": false
                                 },
                                 "additionalProperties": true
                             }
@@ -866,7 +922,7 @@
                                         "$id": "#/properties/onSlashCommand/items/anyOf/0/properties/pipelineRef/properties/ref",
                                         "type": "string",
                                         "title": "The ref schema",
-                                        "description":"branch name for GHA workflow if different from default",
+                                        "description": "branch name for GHA workflow if different from default",
                                         "default": "",
                                         "examples": [
                                             "master",
@@ -983,7 +1039,8 @@
                                                 }
                                             ]
                                         }
-                                    }
+                                    },
+                                    "directPush": false
                                 },
                                 "additionalProperties": true
                             }
