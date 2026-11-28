@@ -585,11 +585,12 @@ export class GhaChecks {
                 },
                 actions: this.getAvailableActions()
             };
+            const checkName = this.hookToCheckName(workflowRun.hook, workflowRun.trigger_event as TriggerEvent);
             try {
                 await octokit.rest.checks.update(params);
-                this.log.info(`Updating pr-status check with id ${workflowRun.pr_check_id} for ${this.targetLabel(workflowRun.pr_number, workflowRun.head_sha)}` + " in progress");
+                this.log.info(`Updating ${checkName} check with id ${workflowRun.pr_check_id} for ${this.targetLabel(workflowRun.pr_number, workflowRun.head_sha)} in progress`);
             } catch (error) {
-                this.log.error(error, `Failed to update pr-status check with id ${workflowRun.pr_check_id} for ${this.targetLabel(workflowRun.pr_number, workflowRun.head_sha)} in progress`);
+                this.log.error(error, `Failed to update ${checkName} check with id ${workflowRun.pr_check_id} for ${this.targetLabel(workflowRun.pr_number, workflowRun.head_sha)} in progress`);
             }
         }
     }
@@ -757,15 +758,16 @@ export class GhaChecks {
                     },
                     actions: actions
                 };
+                const checkName = this.hookToCheckName(allPRWorkflowRuns[0].hook, allPRWorkflowRuns[0].trigger_event as TriggerEvent);
                 try {
                     await octokit.rest.checks.update(params);
-                    this.log.info(`Updating pr-status check with id ${prCheckId} for ${prLabel}` + " completed");
+                    this.log.info(`Updating ${checkName} check with id ${prCheckId} for ${prLabel} completed`);
                     await gha_workflow_runs(db).update({pr_check_id: prCheckId}, {
                         pr_conclusion: conclusion,
                     });
                     await this.createPRCommentWithCheckUrlAfterMergeIfFailed(octokit, owner, repo, prNumber, allPRWorkflowRuns[0], conclusion, summary);
                 } catch (error) {
-                    this.log.error(error, "Failed to update pr-status check with id " + prCheckId + " for " + prLabel + "as completed");
+                    this.log.error(error, `Failed to update ${checkName} check with id ${prCheckId} for ${prLabel} as completed`);
                 }
             } else {
                 this.log.info("Some jobs not finished for " + prLabel);

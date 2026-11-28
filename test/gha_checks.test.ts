@@ -675,6 +675,27 @@ describe('gha_checks', () => {
             ]
         });
         expect(updateMock).not.toHaveBeenCalled();
+        expect(logMock.info).toHaveBeenCalledWith(expect.stringMatching(/^Updating pr-status check with id 3 for .* in progress$/));
+    });
+
+    it('logs the push-status check name when a direct push run is in progress', async () => {
+        findOneMock.mockImplementation((query: any) => ({
+            ...defaultFindOne(query), hook: 'onBranchMerge', trigger_event: 'push', pr_number: null,
+        }));
+        try {
+            const octokit = {
+                rest: {
+                    checks: {update: vi.fn().mockResolvedValue({data: {id: 2}, status: 200})},
+                    actions: {downloadJobLogsForWorkflowRun: vi.fn().mockResolvedValue({data: 'logs', status: 200})},
+                }
+            }
+            // @ts-ignore
+            await checks.updatePRStatusCheckInProgress(octokit, workflowJobInProgressPayload);
+            const lines = logMock.info.mock.calls.map(c => String(c[0])).filter(l => l.startsWith("Updating"));
+            expect(lines).toEqual([expect.stringMatching(/^Updating push-status check with id 3 for push 1234567890 in progress$/)]);
+        } finally {
+            findOneMock.mockImplementation(defaultFindOne);
+        }
     });
 
     it('should update pr-status check, when workflow run completed', async () => {
