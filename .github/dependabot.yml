@@ -20,6 +20,14 @@ updates:
       # @types/node major must track the runtime major in .nvmrc / Dockerfile
       - dependency-name: "@types/node"
         update-types: ["version-update:semver-major"]
+    groups:
+      # vitest requires its @vitest/* plugins at the exact same version, and vite as a peer;
+      # bumped separately they load mixed versions (coverage then silently reports 0/0 lines)
+      vitest:
+        patterns:
+          - "vitest"
+          - "@vitest/*"
+          - "vite"
 
   - package-ecosystem: github-actions
     directory: "/"
