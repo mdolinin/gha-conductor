@@ -417,6 +417,23 @@ docker run -e APP_ID=<app-id> -e PRIVATE_KEY=<pem-value> -e WEBHOOK_SECRET=<secr
 7. Update the webhook URL in the GitHub App settings to point to your server
 8. (Optional) Update branch protection rules to require successful `pr-status` check before merging
 
+### Upgrading
+
+The container does not apply migrations on start. Before rolling out a new image, apply the migrations of that
+version to the database (they are idempotent):
+
+```sh
+export DATABASE_URL=<your-database-url>
+yarn db:migrate
+```
+
+Migrations are written so the previous version keeps working against the migrated schema, so migrate first, then deploy.
+
+- **v1.24.0 (direct pushes)** adds migration `0006`. Without it the new version fails to record PR merge and push runs.
+  It builds an index on `gha_workflow_runs`, which blocks writes to that table while it runs (seconds on typical sizes).
+  If you roll back to an earlier version, runs started by a direct push have no PR number and their `push-status` check
+  may not be updated by the older version; PR runs are unaffected.
+
 ## Contributing
 
 If you have suggestions for how gha-conductor could be improved, or want to report a bug, open an issue! We'd love all and any contributions.
