@@ -1,3 +1,10 @@
+# [1.24.0](https://github.com/mdolinin/gha-conductor/compare/v1.23.1...v1.24.0) (2026-11-28)
+
+
+### Features
+
+* trigger onBranchMerge hooks on allow-listed direct pushes ([#572](https://github.com/mdolinin/gha-conductor/issues/572)) ([e97758a](https://github.com/mdolinin/gha-conductor/commit/e97758a6c02967f2f6f8abbe45fe7144a363b514))
+
 ## [1.23.1](https://github.com/mdolinin/gha-conductor/compare/v1.23.0...v1.23.1) (2026-11-02)
 
 
