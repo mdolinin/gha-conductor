@@ -1,0 +1,192 @@
+import {afterAll, afterEach, beforeEach, describe, expect, it} from "vitest";
+import nock from "nock";
+import pino from "pino";
+import fs from "fs";
+import path from "path";
+import {Probot, ProbotOctokit} from "probot";
+import myProbotApp from "../../src/index.js";
+import db, {gha_workflow_runs} from "../../src/db/database.js";
+import {Hooks} from "../../src/hooks.js";
+import pushDirectPayload from "../fixtures/push.direct.json" with {type: "json"};
+import {DIRECT_PUSH, hooksYaml, REPO, resetDb, seedHooks, silentLog} from "./helpers.js";
+
+// The push webhook end to end against real Postgres: hooks snapshot, run claiming and dedupe, run records and
+// check aggregation all hit the database; only GitHub is mocked.
+const privateKey = fs.readFileSync(path.join(__dirname, "../fixtures/mock-cert.pem"), "utf-8");
+const API = "https://api.github.com";
+const R = `/repos/${REPO}`;
+const BEFORE = pushDirectPayload.before;
+const AFTER = pushDirectPayload.after;
+
+const WORKFLOW_FILE = `
+on:
+  workflow_dispatch:
+    inputs:
+      PIPELINE_NAME:
+        required: true
+      SERIALIZED_VARIABLES:
+        required: true
+`;
+
+interface GitHubMock {
+    dispatches: Record<string, any>[];
+    checkCreates: Record<string, any>[];
+    checkUpdates: Record<string, any>[];
+}
+
+// nock 15 evaluates every interceptor's body matcher for each request (whatever its path) and hangs on reply
+// callbacks for Octokit POSTs, so requests are recorded once, by body shape, from the matcher that accepts them.
+function recorder(seen: GitHubMock, kind: keyof GitHubMock) {
+    return (body: Record<string, any>) => {
+        const shape: keyof GitHubMock = "inputs" in body ? "dispatches" : "head_sha" in body ? "checkCreates" : "checkUpdates";
+        if (shape === kind) {
+            seen[kind].push(body);
+        }
+        return shape === kind;
+    };
+}
+
+function mockGitHub(opts: { pullsForCommit?: unknown[] } = {}): GitHubMock {
+    const seen: GitHubMock = {dispatches: [], checkCreates: [], checkUpdates: []};
+    nock(API).persist()
+        .post("/app/installations/44167724/access_tokens")
+        .reply(200, {token: "test", permissions: {pull_requests: "write", checks: "write", actions: "write"}})
+        .get(`${R}/contents/.github%2Fgha-conductor-config.yaml`)
+        .reply(200, "gha_hooks_file: .gha.yaml")
+        // snapshot age check: hooks were cached at `before`
+        .get(`${R}/compare/${BEFORE}...${BEFORE}`).query(true)
+        .reply(200, {status: "identical", commits: [], files: []})
+        // changes of the push
+        .get(`${R}/compare/${BEFORE}...${AFTER}`).query(true)
+        .reply(200, {
+            status: "ahead",
+            commits: [{sha: AFTER, commit: {message: "chore(example-app): bump image tag"}}],
+            files: [{filename: "apps/example-app/deploy/values.yaml", status: "modified"}],
+        })
+        .get(`${R}/commits/${AFTER}/pulls`)
+        .reply(200, opts.pullsForCommit ?? [])
+        .get(`${R}/actions/workflows/deploy.yaml`)
+        .reply(200, {state: "active", path: ".github/workflows/deploy.yaml"})
+        .get(`${R}/contents/.github%2Fworkflows%2Fdeploy.yaml`).query(true)
+        .reply(200, {content: Buffer.from(WORKFLOW_FILE).toString("base64")})
+        .post(`${R}/actions/workflows/deploy.yaml/dispatches`, recorder(seen, "dispatches"))
+        .reply(200, {workflow_run_id: 9001, run_url: `${API}${R}/actions/runs/9001`, html_url: "https://github.com/example-org/example-repo/actions/runs/9001"})
+        .post(`${R}/check-runs`, recorder(seen, "checkCreates"))
+        .reply(201, {id: 7, html_url: "https://github.com/example-org/example-repo/runs/7"})
+        .patch(/\/repos\/example-org\/example-repo\/check-runs\/\d+/, recorder(seen, "checkUpdates"))
+        .reply(200, {});
+    return seen;
+}
+
+async function receivePush(payload = pushDirectPayload) {
+    const probot = new Probot({
+        appId: 123,
+        privateKey,
+        log: process.env.IT_DEBUG ? pino({level: "debug"}) as any : silentLog,
+        Octokit: ProbotOctokit.defaults({retry: {enabled: false}, throttle: {enabled: false}}),
+    });
+    await probot.load(myProbotApp);
+    await probot.receive({name: "push", id: "1", payload: JSON.parse(JSON.stringify(payload))} as any);
+}
+
+describe("direct push webhook against Postgres", () => {
+    beforeEach(async () => {
+        nock.disableNetConnect();
+        await resetDb();
+        await seedHooks(hooksYaml(DIRECT_PUSH), {branchHeadSha: BEFORE});
+    });
+
+    afterEach(() => {
+        nock.cleanAll();
+    });
+
+    afterAll(() => db.dispose());
+
+    it("dispatches an allow-listed direct push once and records it as a push run", async () => {
+        const gh = mockGitHub();
+        await receivePush();
+
+        expect(gh.dispatches).toHaveLength(1);
+        expect(gh.dispatches[0].ref).toBe("main");
+        expect(gh.dispatches[0].inputs.PIPELINE_NAME).toBe(`platform-example-app-deploy-${AFTER}`);
+        const vars = JSON.parse(gh.dispatches[0].inputs.SERIALIZED_VARIABLES);
+        expect(vars).toMatchObject({
+            PR_NUMBER: "",
+            PR_ACTION: "push",
+            PUSH_PUSHER: "release-bot",
+            PUSH_BEFORE_SHA: BEFORE,
+            PUSH_AFTER_SHA: AFTER,
+            PUSH_BRANCH: "main",
+            TRIGGER_EVENT: "push",
+        });
+        expect(gh.checkCreates.map(c => c.name)).toEqual(["push-status"]);
+
+        const rows = await gha_workflow_runs(db).find({repo_full_name: REPO}).all();
+        expect(rows).toHaveLength(1);
+        expect(rows[0]).toMatchObject({
+            name: "platform-example-app-deploy",
+            pr_number: null,
+            trigger_event: "push",
+            branch: "main",
+            head_sha: AFTER,
+            merge_commit_sha: AFTER,
+            hook: "onBranchMerge",
+            pr_check_id: 7n,
+            workflow_run_id: 9001n,
+        });
+    });
+
+    it("does not dispatch again when the same push is redelivered", async () => {
+        const gh = mockGitHub();
+        await receivePush();
+        await receivePush();
+
+        expect(gh.dispatches).toHaveLength(1);
+        expect(await gha_workflow_runs(db).count({repo_full_name: REPO})).toBe(1);
+        expect(JSON.stringify(gh.checkUpdates.at(-1))).toContain("Already triggered by");
+    });
+
+    it("skips the push when the PR merge path already claimed the commit", async () => {
+        const hooks = new Hooks(silentLog);
+        const prRun = (hooks as any).buildRunRecord("platform-example-app-deploy", "feedface", AFTER, "deploy", {}, 42, 5,
+            "onBranchMerge", REPO, false, "pull_request");
+        expect(await hooks.claimRun(prRun, "main")).not.toBeNull();
+
+        const gh = mockGitHub();
+        await receivePush();
+
+        expect(gh.dispatches).toHaveLength(0);
+        expect(JSON.stringify(gh.checkUpdates.at(-1))).toContain("Already triggered by the pull request merge; see pr-merge.");
+        const rows = await gha_workflow_runs(db).find({repo_full_name: REPO}).all();
+        expect(rows.map(r => r.pr_number)).toEqual([42]);
+    });
+
+    it("ignores a push from a pusher that is not allow-listed", async () => {
+        const gh = mockGitHub();
+        await receivePush({...pushDirectPayload, sender: {...pushDirectPayload.sender, login: "someone-else"}});
+
+        expect(gh.dispatches).toHaveLength(0);
+        expect(gh.checkCreates).toHaveLength(0);
+        expect(await gha_workflow_runs(db).count({repo_full_name: REPO})).toBe(0);
+    });
+
+    it("ignores a push that GitHub associates with a merged PR", async () => {
+        const gh = mockGitHub({
+            pullsForCommit: [{number: 42, merged_at: "2026-11-27T10:00:00Z", merge_commit_sha: AFTER, base: {ref: "main"}}],
+        });
+        await receivePush();
+
+        expect(gh.dispatches).toHaveLength(0);
+        expect(await gha_workflow_runs(db).count({repo_full_name: REPO})).toBe(0);
+    });
+
+    it("drops hooks whose snapshot is newer than the push's before commit", async () => {
+        await resetDb();
+        await seedHooks(hooksYaml(DIRECT_PUSH), {branchHeadSha: AFTER});
+        const gh = mockGitHub();
+        await receivePush();
+
+        expect(gh.dispatches).toHaveLength(0);
+        expect(await gha_workflow_runs(db).count({repo_full_name: REPO})).toBe(0);
+    });
+});
