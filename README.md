@@ -15,6 +15,7 @@ This can be achieved by using `paths` filter in the workflow definition, but it 
 - Trigger workflows based on PR open/updated, closed or merged events
 - Trigger workflows based on what files changed in the pull request
 - Trigger workflows based on what branch the pull request is merged into
+- Trigger workflows on pushes to a branch with `onPush` hooks (by branch, changed files, commit message and pusher), test them on a branch before merging, and replay changed hooks against recent pushes
 - Trigger workflows based on /slash commands in PR comments (e.g. `/validate param=value`)
   ![pr-comment-command](./docs/pr-comment-command.png)
 - Automatically reload hooks from `.gha.yaml` files when pushing to any branch that already exists in the database (force-push safe)
@@ -288,6 +289,116 @@ A hook with `fileChangesMatchAny: ["apps/example-app/**"]` would retrigger itsel
 - `directPush` does not change who can push. Branch protection and bypass lists still decide that.
 - Direct pushes skip PR-time checks such as `pr-status`. If you rely on those for these paths, move the validation into the pipeline.
 
+## onPush hooks
+
+An `onPush` hook is a standalone hook type that runs on pushes to a branch, with no pull request and no `onBranchMerge`
+hook involved. Use it for work that should follow commits landing on a branch, such as deploying when
+a bot or an agent pushes a change. The check created for these runs is `push-status`.
+
+```yaml
+onPush:
+  - name: deploy
+    pipelineRef:
+      name: common-job
+    pipelineRunValues:
+      params:
+        COMMAND: make deploy
+    triggerConditions:
+      branchMatchesAny: ["main"]          # required
+      fileChangesMatchAny:                # optional
+        - "apps/example-app/**"
+      anyOf:                              # optional: OR of AND groups
+        - pusherIsAny: ["release-bot"]
+        - commitMessageContainsAny: ["[deploy example-app]"]
+```
+
+### Conditions
+
+A hook fires on a push when the pushed branch matches `branchMatchesAny` **and** every list present at the top level matches **and**,
+if `anyOf` is present, at least one `anyOf` entry matches (all lists inside that entry must match).
+
+- `branchMatchesAny`: required; globs matched against the pushed branch (minimatch, dotfiles included).
+- `fileChangesMatchAny`: globs; matches when any file changed by the push matches (minimatch, dotfiles included).
+- `commitMessageContainsAny`: case-sensitive substrings, no regex; matches when any commit message in the push contains one.
+- `pusherIsAny`: exact, case-sensitive logins matched against `sender.login` only (logins of GitHub Apps include the `[bot]` suffix); commit author and committer are never used.
+- Entries must be at least 3 characters long, and every list must be non-empty. An `anyOf` entry needs at least one list.
+- A condition on who or what pushed is required: `pusherIsAny` or `commitMessageContainsAny` must be present at the top level, or in every `anyOf` entry. A hook that only matches branch and files is rejected, so it can't fire on every push by anyone.
+
+The `push-status` check output lists which hooks triggered and why, and which did not.
+
+Pushes that never trigger `onPush` hooks:
+
+- branch deletes, pushes to refs that are not branches (tags), and pushes made by the app itself (loop guard)
+- pushes with no commits, unless they are force-pushes (force-pushes are evaluated)
+- pull request merges; those are handled by the merge path (`onBranchMerge`), see [Direct pushes](#direct-pushes)
+
+### Variables for onPush runs
+
+`onPush` runs use the push variables from [Variables passed to pipelines](#variables-passed-to-pipelines) (`PR_NUMBER` is empty, `PR_ACTION` is `"push"`, `PUSH_*` describe the push)
+and add:
+
+| Key                 | Value                                                                                              |
+|---------------------|----------------------------------------------------------------------------------------------------|
+| `TRIGGER_EVENT`     | `"push"`                                                                                           |
+| `HOOK_CONFIG`       | `"trusted"` or `"draft"`, see below                                                                |
+| `CONCURRENCY_KEY`   | `<prefix>-<branch>` for trusted runs, `<prefix>-<branch>-draft` for draft runs (`<prefix>` is the hook's unique pipeline prefix) |
+
+Draft runs get their own concurrency key, so a test run on a branch never cancels or queues behind a real run. See [Concurrency](#concurrency) for the workflow snippet.
+
+### Trust model
+
+`onPush` hooks that fire for real (`HOOK_CONFIG=trusted`) always come from the **default branch**, whichever branch is pushed to.
+A branch can't grant itself a run by editing its own `.gha.yaml`.
+
+- A push to the default branch is authorized only by hooks stored **before** that push, and only if they are not newer than the push's `before` sha.
+  A push can't authorize itself: a change to the hooks made in that push takes effect from the next push.
+- A pull request that changes an `onPush` hook is reviewed like any other change; once merged to the default branch, the new hook is live.
+
+### Testing on a branch (draft hooks)
+
+To try a new or changed `onPush` hook before merging it, push the change to a branch. The hooks files that branch changed relative to
+the default branch are read from the branch, and their `onPush` hooks run as **draft** hooks:
+
+- the check is `push-status (draft)` (the trusted one is `push-status`), and the run gets `HOOK_CONFIG=draft`
+- the workflow is dispatched on the **pushed branch**, always, ignoring `pipelineRef.ref`
+- a draft hook fires only for pushes to the branch it comes from, and still has to match its own conditions, including `branchMatchesAny`
+- draft runs never create or update a `push-status` check, including when re-run
+- a hooks file the branch changed replaces the default branch's version for that push: its trusted hooks do not run, and they never fall back to the default branch's copy
+
+Pipelines should guard dangerous steps on `HOOK_CONFIG`, for example deploy to production only when it is `trusted`.
+
+If any hooks file changed on the branch is invalid (schema or YAML errors, a file that can't be fetched, or a pipeline prefix repeated across the changed files),
+the push gets a failing `push-status (draft)` check with annotations on the offending files, and no draft hooks run for that push.
+
+Fallback: if the compare call against the default branch fails, or the compare is truncated at 300 files, the overridden files are unknown.
+The default branch's trusted versions then run as they are, and a warning is logged. Hooks files beyond the 300-file limit may therefore run their trusted version.
+
+#### Rulesets
+
+If you use required checks, require only `push-status`, never `push-status (draft)`. The draft check appears only on pushes to branches
+that change hooks files, and it can fail by design while someone is iterating, so requiring it would block unrelated pushes and
+merges that never produce it (a required check that is never reported blocks forever).
+
+### Replay of changed hooks in a pull request
+
+When a pull request is opened or updated (`opened`, `synchronize`) and it changes `onPush` hooks whose `branchMatchesAny` matches the PR's base branch,
+gha-conductor replays those hooks against the last 20 `push` and `force-push` entries of the base branch and reports the result in an informational
+`onpush-replay` check (conclusion `neutral`, never blocking). For each hook it says on how many of the recent pushes it would have fired, with the shas and reasons,
+or the most common reason it did not. Pushes that were pull request merges are excluded, and nothing is dispatched.
+Use it to see whether the new conditions are too wide or too narrow before merging.
+
+### Loop safety for onPush
+
+Do not allow-list an identity that the triggered workflow itself pushes with. If `pusherIsAny` contains `release-bot` and the workflow
+pushes back to the same branch as `release-bot`, every run triggers the next. Scope the hook with `fileChangesMatchAny` or `commitMessageContainsAny`
+so it does not match its own write-back, or push back with a different identity (see [Loop safety](#loop-safety) under Direct pushes).
+Pushes made by the app itself are always ignored.
+
+### Running next to `directPush`
+
+`onPush` and `directPush` are independent. If an `onBranchMerge` hook with `directPush` and an `onPush` hook cover the same files, **both run** on one push,
+each with its own workflow run and a `push-status` check. Keep only one of them for a given job if you want a single run.
+
 ## Usage
 
 * Install the app on your GitHub account or organization
@@ -433,6 +544,10 @@ Migrations are written so the previous version keeps working against the migrate
   It builds an index on `gha_workflow_runs`, which blocks writes to that table while it runs (seconds on typical sizes).
   If you roll back to an earlier version, runs started by a direct push have no PR number and their `push-status` check
   may not be updated by the older version; PR runs are unaffected.
+
+- **onPush hooks** add migration `0007` (new `onPush` hook type, `push_trigger_conditions` on `gha_hooks`, `hook_config` on `gha_workflow_runs`).
+  Apply it before deploying. If you roll back to an earlier image, that image rewrites hook rows without `onPush` hooks when it reloads them.
+  After upgrading again, force a full reload: add the `gha-conductor:load` label to a PR, or delete the repo's rows from `gha_hooks`.
 
 ## Contributing
 

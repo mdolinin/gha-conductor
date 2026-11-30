@@ -7,6 +7,8 @@ Probot 14 GitHub App (TypeScript ESM, Node 24 via `.nvmrc`, Postgres via `@datab
 - `yarn test --run` - unit tests (vitest; octokit and DB are mocked)
 - `INTEGRATION_DATABASE_URL=postgres://... yarn test:integration` - `test/integration/` against a real, disposable Postgres (migrated, then truncated per test; GitHub still mocked with nock). Never point it at the `.env` database. CI runs it in a `postgres:16` service.
 - nock 15 runs every interceptor's body matcher against every request (any path) and hangs on `.reply(fn)` for Octokit POSTs; record request bodies by shape in the matcher.
+- nock body matchers receive `""` for GET requests, so only match bodies on POST/PATCH.
+- The repo activity API (`GET /repos/{owner}/{repo}/activity`) pages by cursor: follow the `after` param from the `Link` header's `rel="next"`, not `page`.
 - `yarn db:migrate` - apply `migrations/` to `DATABASE_URL` from `.env` (idempotent)
 - `node ./lib/main.js` - run the app locally; with `WEBHOOK_PROXY_URL` in `.env` it receives webhooks via smee
 - `node lib/healthcheck.js` - same check as Docker HEALTHCHECK (`GET /api/health`)
