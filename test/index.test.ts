@@ -828,6 +828,16 @@ describe("gha-conductor app", () => {
         expect(triggerReRunPRCheckMock).toHaveBeenCalledTimes(1);
     });
 
+    it("when user click re-run link on failed push-status (draft), trigger the check's workflows again", async () => {
+        const payload = {
+            ...prStatuscheckRunReRequestedPayload,
+            check_run: {...prStatuscheckRunReRequestedPayload.check_run, name: "push-status (draft)"},
+        };
+        await probot.receive({name: "check_run", payload: payload as any});
+        expect(triggerReRunPRCheckMock).toHaveBeenCalledTimes(1);
+        expect(triggerReRunWorkflowRunCheckMock).not.toHaveBeenCalled();
+    });
+
     it("when user click re-run checks button on PR, trigger workflows again", async () => {
         const mock = nock("https://api.github.com")
             .post("/app/installations/44167724/access_tokens")

@@ -101,6 +101,21 @@ describe("workflow run records in Postgres", () => {
         expect(rows.map(r => r.branch)).toEqual(["main", "release"]);
     });
 
+    it("claimRun keeps trusted and draft claims separate", async () => {
+        const pushRun = (hookConfig: "trusted" | "draft") => (hooks as any).buildRunRecord("platform-example-app-deploy", SHA, SHA,
+            "deploy", {PIPELINE_NAME: "deploy"}, null, 7, "onPush", REPO, false, "push", hookConfig);
+        expect(await hooks.claimRun(pushRun("trusted"), "agent/x")).not.toBeNull();
+        expect(await hooks.claimRun(pushRun("draft"), "agent/x")).not.toBeNull();
+        expect(await hooks.claimRun(pushRun("draft"), "agent/x")).toBeNull();
+        expect(await hooks.claimRun(pushRun("trusted"), "agent/x")).toBeNull();
+        // an onBranchMerge run of the same prefix and commit is a separate claim from onPush runs
+        expect(await hooks.claimRun(run(), "agent/x")).not.toBeNull();
+        const rows = await gha_workflow_runs(db).find({repo_full_name: REPO}).orderByAsc("id").all();
+        expect(rows.map(r => [r.hook, r.hook_config, r.trigger_event])).toEqual([
+            ["onPush", "trusted", "push"], ["onPush", "draft", "push"], ["onBranchMerge", "trusted", "push"],
+        ]);
+    });
+
     it("claimRun does not let a failed, unbound dispatch block a retry", async () => {
         const first = await hooks.claimRun(run(), "main");
         await gha_workflow_runs(db).update({id: first!.id}, {status: "completed", conclusion: "failure"});
