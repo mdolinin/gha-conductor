@@ -1,0 +1,76 @@
+import {minimatch} from "minimatch";
+
+export interface PushConditionLists {
+    fileChangesMatchAny?: string[];
+    commitMessageContainsAny?: string[];
+    pusherIsAny?: string[];
+}
+
+export interface OnPushTriggerConditions extends PushConditionLists {
+    branchMatchesAny: string[];
+    anyOf?: PushConditionLists[];
+}
+
+export interface PushFacts {
+    branch: string;
+    pusher: string;
+    files: string[];
+    messages: string[];
+}
+
+export interface PushVerdict {
+    fired: boolean;
+    reason: string;
+}
+
+type ListName = keyof PushConditionLists;
+
+const LIST_ORDER: ListName[] = ["commitMessageContainsAny", "fileChangesMatchAny", "pusherIsAny"];
+
+/** Returns a short description of what matched, or undefined when the list is present and does not match. */
+function matchList(name: ListName, list: string[], facts: PushFacts): string | undefined {
+    switch (name) {
+        case "commitMessageContainsAny":
+            return list.some(s => facts.messages.some(m => m.includes(s))) ? "commit message" : undefined;
+        case "fileChangesMatchAny":
+            return list.some(p => facts.files.some(f => minimatch(f, p, {dot: true}))) ? "file changes" : undefined;
+        case "pusherIsAny":
+            return list.includes(facts.pusher) ? `pusher ${facts.pusher}` : undefined;
+    }
+}
+
+/** ANDs the lists present in `lists`; returns the matched descriptions, or the names of the lists that missed. */
+function evalLists(lists: PushConditionLists, facts: PushFacts): {matched: string[]; missed: string[]} {
+    const matched: string[] = [];
+    const missed: string[] = [];
+    for (const name of LIST_ORDER) {
+        const list = lists[name];
+        if (!list) continue;
+        const hit = matchList(name, list, facts);
+        if (hit) matched.push(hit);
+        else missed.push(name);
+    }
+    return {matched, missed};
+}
+
+export function evaluatePushConditions(conds: OnPushTriggerConditions, facts: PushFacts): PushVerdict {
+    if (!conds.branchMatchesAny.some(p => minimatch(facts.branch, p, {dot: true}))) {
+        return {fired: false, reason: `branchMatchesAny: branch ${facts.branch} matches none of ${conds.branchMatchesAny.join(", ")}`};
+    }
+    const top = evalLists(conds, facts);
+    if (top.missed.length > 0) {
+        return {fired: false, reason: `top-level miss: ${top.missed.join(", ")}`};
+    }
+    if (!conds.anyOf) {
+        return {fired: true, reason: `branch ${facts.branch}`};
+    }
+    const misses: string[] = [];
+    for (let i = 0; i < conds.anyOf.length; i++) {
+        const entry = evalLists(conds.anyOf[i], facts);
+        if (entry.missed.length === 0) {
+            return {fired: true, reason: `entry ${i + 1}: ${entry.matched.join(", ")}`};
+        }
+        misses.push(`entry ${i + 1}: ${entry.missed.join(", ")}`);
+    }
+    return {fired: false, reason: `no anyOf entry matched (${misses.join("; ")})`};
+}
