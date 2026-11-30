@@ -13,12 +13,17 @@ vi.mock('../src/db/database', async (importOriginal) => {
         ...mod,
         default: {},
         gha_hooks: vi.fn(() => ({find: findMock})),
+        gha_workflow_runs: vi.fn(() => ({find: runsFindMock})),
     }
 });
+
+const runsAllMock = vi.fn();
+const runsFindMock = vi.fn().mockImplementation(() => ({all: runsAllMock}));
 
 // test/setup.ts stubs the DB lookups globally; this file tests the real implementation.
 vi.mocked(OnPush.prototype.findTrustedHooks).mockRestore();
 vi.mocked(OnPush.prototype.hasHooksForBranch).mockRestore();
+vi.mocked(OnPush.prototype.allClaimed).mockRestore();
 
 const logMock = {info: vi.fn(), warn: vi.fn(), debug: vi.fn(), error: vi.fn()};
 const log = logMock as unknown as Logger;
@@ -84,6 +89,33 @@ describe("OnPush", () => {
         });
     });
 
+    describe("allClaimed", () => {
+        const claimed = (name: string, over: Record<string, unknown> = {}) => ({name, status: null, conclusion: null, workflow_run_id: null, ...over});
+
+        it("is true only when every prefix has a claimed run of this push and config", async () => {
+            runsAllMock.mockResolvedValue([claimed("p1"), claimed("p2", {status: "completed", conclusion: "success", workflow_run_id: 9})]);
+            expect(await onPush.allClaimed("org/example-app", "agent/x", "sha", "draft", ["p1", "p2"])).toBe(true);
+            expect(runsFindMock).toHaveBeenCalledWith(expect.objectContaining({
+                repo_full_name: "org/example-app", branch: "agent/x", merge_commit_sha: "sha", hook: "onPush", hook_config: "draft",
+            }));
+            runsAllMock.mockResolvedValue([claimed("p1")]);
+            expect(await onPush.allClaimed("org/example-app", "agent/x", "sha", "draft", ["p1", "p2"])).toBe(false);
+        });
+
+        it("ignores failed runs that were never bound, as claimRun does", async () => {
+            runsAllMock.mockResolvedValue([claimed("p1", {status: "completed", conclusion: "failure"})]);
+            expect(await onPush.allClaimed("org/example-app", "agent/x", "sha", "trusted", ["p1"])).toBe(false);
+            runsAllMock.mockResolvedValue([claimed("p1", {status: "completed", conclusion: "failure", workflow_run_id: 9})]);
+            expect(await onPush.allClaimed("org/example-app", "agent/x", "sha", "trusted", ["p1"])).toBe(true);
+        });
+
+        it("is false for no prefixes without querying", async () => {
+            runsFindMock.mockClear();
+            expect(await onPush.allClaimed("org/example-app", "agent/x", "sha", "trusted", [])).toBe(false);
+            expect(runsFindMock).not.toHaveBeenCalled();
+        });
+    });
+
     describe("evaluate", () => {
         it("fires matching candidates and skips the others with reasons", () => {
             const candidates: PushCandidate[] = [
@@ -113,6 +145,20 @@ describe("OnPush", () => {
             ], facts);
             expect(ev.fired.map(f => f.candidate.hook.hook_name)).toEqual(["first", "draft-one"]);
             expect(ev.skipped).toEqual([]);
+        });
+
+        it("never fires a draft that comes from another branch than the pushed one", () => {
+            const wide = {branchMatchesAny: ["**"], pusherIsAny: ["release-bot"]};
+            const ev = onPush.evaluate([
+                {hook: hook({hook_name: "foreign", branch: "agent/y", push_trigger_conditions: wide}), config: "draft"},
+                {hook: hook({hook_name: "own", pipeline_unique_prefix: "p2", push_trigger_conditions: wide}), config: "draft"},
+                // trusted hooks come from the default branch and apply to every branch they match
+                {hook: hook({hook_name: "trusted", branch: "agent/y", push_trigger_conditions: wide}), config: "trusted"},
+            ], facts);
+            expect(ev.fired.map(f => f.candidate.hook.hook_name)).toEqual(["own", "trusted"]);
+            expect(ev.skipped.map(f => [f.candidate.hook.hook_name, f.reason])).toEqual([
+                ["foreign", "draft hook from branch agent/y does not apply to a push to main"],
+            ]);
         });
 
         it("drops a duplicate that would have been skipped", () => {
@@ -301,7 +347,8 @@ ${branches.map(b => `        - "${b}"`).join("\n")}
             const [message] = logMock.warn.mock.calls[0];
             expect(message).toContain("300");
             expect(message).toContain("agent/x");
-            expect(message).toContain("trusted version");
+            expect(message).toContain("get no draft run");
+            expect(message).not.toContain("may run");
         });
 
         it("does not warn about truncation for a short compare", async () => {

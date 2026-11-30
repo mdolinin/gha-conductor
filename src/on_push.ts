@@ -1,8 +1,9 @@
 import {Logger, ProbotOctokit} from "probot";
 import type {components} from "@octokit/openapi-types";
-import db, {gha_hooks} from "./db/database.js";
+import {anyOf} from "@databases/pg-typed";
+import db, {gha_hooks, gha_workflow_runs} from "./db/database.js";
 import {GhaHook, GhaLoader, GhaYamlAnnotation} from "./gha_loader.js";
-import {HookConfig, mapToHook} from "./hooks.js";
+import {HookConfig, isFailedUnboundRun, mapToHook} from "./hooks.js";
 import {evaluatePushConditions, PushFacts} from "./push_conditions.js";
 
 export interface PushCandidate {
@@ -13,7 +14,7 @@ export interface PushCandidate {
 export interface DraftCandidates {
     /** onPush hooks parsed from the pushed branch's changed hooks files, with `branch` set to that branch */
     drafts: GhaHook[];
-    /** hooks files the branch added, modified, removed or renamed (both names): trusted hooks from these are dropped */
+    /** hooks files the branch added, modified, removed or renamed (both names); trusted hooks from these still run */
     overriddenPaths: Set<string>;
     /** validation failures of the changed hooks files; any failure means no drafts for the push */
     annotations: GhaYamlAnnotation[];
@@ -53,18 +54,37 @@ export class OnPush {
         return hooks;
     }
 
+    /**
+     * True when every given onPush hook prefix already has a run claimed for this push (same repo, branch, sha and
+     * config), as `Hooks.claimRun` would see it: a redelivered push then has nothing left to dispatch.
+     */
+    async allClaimed(repoFullName: string, branch: string, sha: string, config: HookConfig, prefixes: string[]): Promise<boolean> {
+        if (prefixes.length === 0) {
+            return false;
+        }
+        const rows = await gha_workflow_runs(db).find({
+            repo_full_name: repoFullName,
+            branch,
+            merge_commit_sha: sha,
+            hook: "onPush",
+            hook_config: config,
+            name: anyOf(prefixes),
+        }).all();
+        const claimed = new Set(rows.filter(r => !isFailedUnboundRun(r)).map(r => r.name));
+        return prefixes.every(prefix => claimed.has(prefix));
+    }
+
     /** True when the branch has any cached hook rows (of any type), i.e. it has been loaded. */
     async hasHooksForBranch(repoFullName: string, branch: string): Promise<boolean> {
         return await gha_hooks(db).count({repo_full_name: repoFullName, branch}) > 0;
     }
 
     /**
-     * Draft candidates of a push to a non-default `branch`: the hooks files it changed relative to the default
-     * branch (compare `defaultBranch...after`) override the default branch's hooks from those paths, and the
-     * onPush hooks of the files that still exist become drafts of `branch`. If any changed hooks file is invalid
-     * or can't be fetched, its failures are returned and no drafts are built, but every path stays overridden, so
-     * a broken edit never falls back to the default branch's version. A failed compare logs and returns nothing:
-     * the overridden paths are unknown, so the trusted hooks run as they are.
+     * Draft candidates of a push to a non-default `branch`: the onPush hooks of the hooks files it changed
+     * relative to the default branch (compare `defaultBranch...after`) that still exist become drafts of `branch`.
+     * They run in addition to the default branch's hooks and never replace them. If any changed hooks file is
+     * invalid or can't be fetched, its failures are returned and no drafts are built. A failed compare logs and
+     * returns nothing, so the push gets no drafts; the trusted hooks run as always.
      */
     async buildDraftCandidates(octokit: InstanceType<typeof ProbotOctokit>, owner: string, repo: string, defaultBranch: string,
                                branch: string, after: string, hooksFileName: string, loader: GhaLoader): Promise<DraftCandidates> {
@@ -78,7 +98,7 @@ export class OnPush {
             files = data.files ?? [];
             if (files.length >= COMPARE_FILES_LIMIT) {
                 this.log.warn(`Compare ${defaultBranch}...${after} in ${owner}/${repo} returned ${files.length} files, the API's limit `
-                    + `of ${COMPARE_FILES_LIMIT}; hooks files of branch ${branch} beyond the limit may run the default branch's trusted version`);
+                    + `of ${COMPARE_FILES_LIMIT}; hooks files of branch ${branch} beyond the limit get no draft run`);
             }
         } catch (e) {
             this.log.warn(e, `Failed to compare ${defaultBranch}...${after} in ${owner}/${repo}; no draft onPush hooks for branch ${branch}`);
@@ -161,6 +181,11 @@ export class OnPush {
                 continue;
             }
             seen.add(key);
+            // defense in depth: a draft only ever applies to pushes to the branch it comes from
+            if (candidate.config === "draft" && candidate.hook.branch !== facts.branch) {
+                evaluation.skipped.push({candidate, reason: `draft hook from branch ${candidate.hook.branch} does not apply to a push to ${facts.branch}`});
+                continue;
+            }
             const conds = candidate.hook.push_trigger_conditions;
             if (!conds) {
                 evaluation.skipped.push({candidate, reason: "no trigger conditions"});

@@ -32,6 +32,14 @@ export interface TriggeredWorkflow {
     deduped?: boolean
 }
 
+/**
+ * A run row marked failed with no bound workflow run comes from a failed dispatch and can never be re-run, so it
+ * never blocks a retry. Unbound rows with no status (204 dispatch) still count as claimed.
+ */
+export function isFailedUnboundRun(r: { status?: string | null, conclusion?: string | null, workflow_run_id?: unknown }): boolean {
+    return r.status === "completed" && r.conclusion === "failure" && r.workflow_run_id == null;
+}
+
 /** Where an onPush hook's config came from: the default branch (`trusted`) or the pushed branch's own unmerged files (`draft`). */
 export type HookConfig = "trusted" | "draft";
 
@@ -546,9 +554,7 @@ export class Hooks {
                 hook_config: run.hook_config,
                 branch: branch,
             }).orderByDesc("id").all();
-            // a row marked failed with no bound run comes from a failed dispatch and can never be re-run,
-            // so it must not block a retry. Unbound rows with no status (204 dispatch) still count.
-            const existing = candidates.find(r => !(r.status === "completed" && r.conclusion === "failure" && r.workflow_run_id == null));
+            const existing = candidates.find(r => !isFailedUnboundRun(r));
             if (existing) {
                 return null;
             }

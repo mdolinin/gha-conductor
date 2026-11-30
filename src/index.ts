@@ -140,10 +140,6 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
             : "";
         await reloadHooksOnPush(context, repoFullName);
         const lookups = sharedPushLookups(context, repoFullName);
-        const onPushCandidates: OnPushCandidates = onPushEligible && !trustedSnapshotFailed
-            ? await findOnPushCandidates(context, repoFullName, pushBranch, defaultBranch, trustedSnapshot)
-            : {candidates: [], draftAnnotations: [], overriddenPaths: new Set()};
-        const onPushWork = onPushCandidates.candidates.length > 0 || onPushCandidates.draftAnnotations.length > 0;
         // a direct-push failure still propagates, but only after the independent onPush path had its turn
         let directPushFailure: { error: unknown } | undefined;
         if (directPushEligible && snapshot.size > 0) {
@@ -153,6 +149,11 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
                 directPushFailure = {error};
             }
         }
+        // onPush candidates are looked up after the direct push dispatch, so its latency is unchanged
+        const onPushCandidates: OnPushCandidates = onPushEligible && !trustedSnapshotFailed
+            ? await findOnPushCandidates(context, repoFullName, pushBranch, defaultBranch, trustedSnapshot)
+            : {candidates: [], draftAnnotations: [], overriddenPaths: new Set()};
+        const onPushWork = onPushCandidates.candidates.length > 0 || onPushCandidates.draftAnnotations.length > 0;
         if (onPushEligible && !trustedSnapshotFailed && !onPushWork) {
             app.log.info(`No onPush candidates for push ${context.payload.after} to ${pushBranch} in ${repoFullName}`);
         }
@@ -272,16 +273,16 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
         candidates: PushCandidate[];
         /** validation failures of the pushed branch's changed hooks files, reported on push-status (draft) */
         draftAnnotations: GhaYamlAnnotation[];
-        /** hooks files the pushed branch changed relative to the default branch */
+        /** hooks files the pushed branch changed relative to the default branch (only used for the PR-merge retry) */
         overriddenPaths: Set<string>;
     }
 
     /**
      * onPush candidates of a push. Trusted ones come from the default branch: for a push to it, the pre-push
      * snapshot minus hooks cached at or after this push; for any other branch, its current rows (the push can't
-     * change them). A default branch without rows is loaded first. For any other branch, its own changed hooks
-     * files override the trusted hooks from those paths, and their onPush hooks are added as drafts of that
-     * branch. Never throws: on error it logs and returns no candidates.
+     * change them). A default branch without rows is loaded first. For any other branch, the onPush hooks of its
+     * own changed hooks files are added as drafts of that branch; they never remove a trusted hook. Never throws:
+     * on error it logs and returns no candidates.
      */
     async function findOnPushCandidates(context: PushContext, repoFullName: string, branch: string, defaultBranch: string,
                                         trustedSnapshot: GhaHook[]): Promise<OnPushCandidates> {
@@ -290,9 +291,8 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
         try {
             if (!await onPush.hasHooksForBranch(repoFullName, defaultBranch)) {
                 // for a push to the default branch the snapshot is empty, so this only serves later pushes
-                const hooksFileName = await getHooksFileNameFromConfig(context, repoFullName);
-                await ghaLoader.loadAllGhaYamlForBranchIfNew(context.octokit, repoFullName, defaultBranch, hooksFileName);
-                app.log.info(`Loaded gha hooks of default branch ${defaultBranch} in repo ${repoFullName} for onPush hooks`);
+                await loadDefaultBranchOnDemand(context, repoFullName, defaultBranch,
+                    branch === defaultBranch ? payload.after : undefined);
             }
             if (branch === defaultBranch) {
                 const owner = payload.repository.owner?.login;
@@ -312,10 +312,11 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
             const hooksFileName = await getHooksFileNameFromConfig(context, repoFullName);
             const {drafts, overriddenPaths, annotations} = await onPush.buildDraftCandidates(context.octokit, owner,
                 payload.repository.name, defaultBranch, branch, payload.after, hooksFileName, ghaLoader);
-            const kept = trusted.filter(hook => !hook.path_to_gha_yaml || !overriddenPaths.has(hook.path_to_gha_yaml));
+            // a branch never removes trusted hooks: the default branch's version of every hook always runs,
+            // and the branch's edited hooks run in addition as drafts
             return {
                 candidates: [
-                    ...kept.map(hook => ({hook, config: "trusted" as const})),
+                    ...trusted.map(hook => ({hook, config: "trusted" as const})),
                     ...drafts.map(hook => ({hook, config: "draft" as const})),
                 ],
                 draftAnnotations: annotations,
@@ -324,6 +325,41 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
         } catch (e) {
             app.log.error(e, `Failed to find onPush hooks for push ${payload.after} to ${branch} in repo ${repoFullName}. No onPush hooks will be triggered`);
             return none;
+        }
+    }
+
+    /**
+     * Default branches whose on-demand load found no hooks, keyed by repo and branch, with the head sha that was
+     * loaded. A repo without hooks would otherwise clone its default branch on every push. Pushes to the default
+     * branch pass their own head, so a moved head is loaded again.
+     */
+    const emptyDefaultBranchLoads = new Map<string, string>();
+
+    async function loadDefaultBranchOnDemand(context: PushContext, repoFullName: string, defaultBranch: string,
+                                             knownHeadSha: string | undefined) {
+        const key = `${repoFullName}\u0000${defaultBranch}`;
+        const cachedSha = emptyDefaultBranchLoads.get(key);
+        if (cachedSha !== undefined && (knownHeadSha === undefined || knownHeadSha === cachedSha)) {
+            app.log.debug(`Default branch ${defaultBranch} of ${repoFullName} had no hooks at ${cachedSha}; not loading it again`);
+            return;
+        }
+        let headSha = knownHeadSha;
+        const owner = context.payload.repository.owner?.login;
+        if (headSha === undefined && owner) {
+            try {
+                const {data} = await context.octokit.rest.repos.getBranch({owner, repo: context.payload.repository.name, branch: defaultBranch});
+                headSha = data.commit.sha;
+            } catch (e) {
+                app.log.warn(e, `Failed to get the head of default branch ${defaultBranch} in ${repoFullName}; loading it without caching the result`);
+            }
+        }
+        const hooksFileName = await getHooksFileNameFromConfig(context, repoFullName);
+        await ghaLoader.loadAllGhaYamlForBranchIfNew(context.octokit, repoFullName, defaultBranch, hooksFileName);
+        app.log.info(`Loaded gha hooks of default branch ${defaultBranch} in repo ${repoFullName} for onPush hooks`);
+        if (headSha !== undefined && !await onPush.hasHooksForBranch(repoFullName, defaultBranch)) {
+            emptyDefaultBranchLoads.set(key, headSha);
+        } else {
+            emptyDefaultBranchLoads.delete(key);
         }
     }
 
@@ -382,6 +418,19 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
         const reasons = onPush.formatReasons(evaluation, config);
         if (evaluation.fired.length === 0) {
             app.log.info(`No ${config} onPush hooks matched push ${after} to ${facts.branch} in ${repoFullName}:\n${reasons}`);
+            return;
+        }
+        // a redelivered push whose fired hooks were all claimed already must not add a second (green) check
+        const firedPrefixes = [...new Set(evaluation.fired.map(({candidate}) => candidate.hook.pipeline_unique_prefix))];
+        let allClaimed = false;
+        try {
+            allClaimed = await onPush.allClaimed(repoFullName, facts.branch, after, config, firedPrefixes);
+        } catch (e) {
+            // not fatal: claimRun still dedupes every run
+            app.log.warn(e, `Failed to look up claimed ${config} onPush runs for push ${after} to ${facts.branch} in repo ${repoFullName}`);
+        }
+        if (allClaimed) {
+            app.log.info(`All ${config} onPush hooks fired by push ${after} to ${facts.branch} in ${repoFullName} were already triggered by an earlier delivery; no new check`);
             return;
         }
         const check = await checks.createPRCheck(octokit, target, "onPush", after, "push", config, reasons);
