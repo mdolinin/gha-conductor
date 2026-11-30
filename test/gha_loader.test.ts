@@ -1328,3 +1328,17 @@ ${triggerConditions}
         expect(failures(annotations).length).toBeGreaterThan(0);
     });
 });
+
+describe('gha yaml schema ajv strict mode', () => {
+    it('compiles without strict-mode warnings', async () => {
+        const {Ajv} = await import("ajv");
+        const schema = (await import("../src/schemas/gha_yaml_schema.json", {with: {type: "json"}})).default;
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+        try {
+            new Ajv({allErrors: true}).compile(schema);
+            expect(warn).not.toHaveBeenCalled();
+        } finally {
+            warn.mockRestore();
+        }
+    });
+});

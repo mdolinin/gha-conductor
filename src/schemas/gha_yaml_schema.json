@@ -1021,11 +1021,13 @@
                                 },
                                 "anyOf": [
                                     {
+                                        "type": "object",
                                         "required": [
                                             "pusherIsAny"
                                         ]
                                     },
                                     {
+                                        "type": "object",
                                         "required": [
                                             "commitMessageContainsAny"
                                         ]
@@ -1036,14 +1038,17 @@
                                         ],
                                         "properties": {
                                             "anyOf": {
+                                                "type": "array",
                                                 "items": {
                                                     "anyOf": [
                                                         {
+                                                            "type": "object",
                                                             "required": [
                                                                 "pusherIsAny"
                                                             ]
                                                         },
                                                         {
+                                                            "type": "object",
                                                             "required": [
                                                                 "commitMessageContainsAny"
                                                             ]
