@@ -354,31 +354,36 @@ A branch can't grant itself a run by editing its own `.gha.yaml`.
 - A push to the default branch is authorized only by hooks stored **before** that push, and only if they are not newer than the push's `before` sha.
   A push can't authorize itself: a change to the hooks made in that push takes effect from the next push.
 - A pull request that changes an `onPush` hook is reviewed like any other change; once merged to the default branch, the new hook is live.
+- The default branch's cached hooks are refreshed by pushes to it and by pull requests into it. If a push webhook to the default branch is missed,
+  the trusted `onPush` config can be stale until the next pull request or a `gha-conductor:load` label.
 
 ### Testing on a branch (draft hooks)
 
 To try a new or changed `onPush` hook before merging it, push the change to a branch. The hooks files that branch changed relative to
-the default branch are read from the branch, and their `onPush` hooks run as **draft** hooks:
+the default branch are read from the branch, and their `onPush` hooks run as **draft** hooks, in addition to the trusted ones:
 
 - the check is `push-status (draft)` (the trusted one is `push-status`), and the run gets `HOOK_CONFIG=draft`
 - the workflow is dispatched on the **pushed branch**, always, ignoring `pipelineRef.ref`
 - a draft hook fires only for pushes to the branch it comes from, and still has to match its own conditions, including `branchMatchesAny`
 - draft runs never create or update a `push-status` check, including when re-run
-- a hooks file the branch changed replaces the default branch's version for that push: its trusted hooks do not run, and they never fall back to the default branch's copy
+- a branch never removes or replaces trusted hooks: the default branch's version of every hook still runs under `push-status`, even when the branch
+  edits, removes or breaks that hooks file. The branch's version runs next to it, as a draft, under `push-status (draft)`
 
 Pipelines should guard dangerous steps on `HOOK_CONFIG`, for example deploy to production only when it is `trusted`.
 
 If any hooks file changed on the branch is invalid (schema or YAML errors, a file that can't be fetched, or a pipeline prefix repeated across the changed files),
 the push gets a failing `push-status (draft)` check with annotations on the offending files, and no draft hooks run for that push.
+The trusted hooks, including those of the broken file, still run under `push-status`.
 
-Fallback: if the compare call against the default branch fails, or the compare is truncated at 300 files, the overridden files are unknown.
-The default branch's trusted versions then run as they are, and a warning is logged. Hooks files beyond the 300-file limit may therefore run their trusted version.
+If the compare call against the default branch fails, the push gets no draft hooks and a warning is logged. If the compare is truncated at 300 files,
+hooks files beyond the limit get no draft run, and a warning is logged. Trusted hooks run as always in both cases.
 
 #### Rulesets
 
 If you use required checks, require only `push-status`, never `push-status (draft)`. The draft check appears only on pushes to branches
 that change hooks files, and it can fail by design while someone is iterating, so requiring it would block unrelated pushes and
 merges that never produce it (a required check that is never reported blocks forever).
+Never require the per-job check names either: a draft hook can reuse a trusted hook's pipeline prefix, so its job checks can carry the same names.
 
 ### Replay of changed hooks in a pull request
 
