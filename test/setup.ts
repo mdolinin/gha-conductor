@@ -10,3 +10,12 @@ vi.mock("../src/direct_push.js", async (importOriginal) => {
     vi.spyOn(mod.DirectPush.prototype, "findCandidateHooks").mockResolvedValue(new Map());
     return mod;
 });
+
+// onPush candidate lookups query Postgres too: no trusted hooks, and the default branch counts as loaded.
+// Tests of the real lookups (test/on_push.test.ts) restore them with mockRestore().
+vi.mock("../src/on_push.js", async (importOriginal) => {
+    const mod = await importOriginal<typeof import("../src/on_push.js")>();
+    vi.spyOn(mod.OnPush.prototype, "findTrustedHooks").mockResolvedValue([]);
+    vi.spyOn(mod.OnPush.prototype, "hasHooksForBranch").mockResolvedValue(true);
+    return mod;
+});

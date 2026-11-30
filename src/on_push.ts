@@ -38,6 +38,11 @@ export class OnPush {
         return hooks;
     }
 
+    /** True when the branch has any cached hook rows (of any type), i.e. it has been loaded. */
+    async hasHooksForBranch(repoFullName: string, branch: string): Promise<boolean> {
+        return await gha_hooks(db).count({repo_full_name: repoFullName, branch}) > 0;
+    }
+
     /** Each candidate lands in exactly one of fired/skipped; a repeated prefix+config is dropped. */
     evaluate(candidates: PushCandidate[], facts: PushFacts): PushEvaluation {
         const evaluation: PushEvaluation = {fired: [], skipped: []};

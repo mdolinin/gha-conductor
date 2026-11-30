@@ -16,6 +16,10 @@ vi.mock('../src/db/database', async (importOriginal) => {
     }
 });
 
+// test/setup.ts stubs the DB lookups globally; this file tests the real implementation.
+vi.mocked(OnPush.prototype.findTrustedHooks).mockRestore();
+vi.mocked(OnPush.prototype.hasHooksForBranch).mockRestore();
+
 const logMock = {info: vi.fn(), warn: vi.fn(), debug: vi.fn(), error: vi.fn()};
 const log = logMock as unknown as Logger;
 

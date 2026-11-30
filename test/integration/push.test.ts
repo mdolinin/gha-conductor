@@ -8,6 +8,7 @@ import myProbotApp from "../../src/index.js";
 import db, {gha_workflow_runs} from "../../src/db/database.js";
 import {Hooks} from "../../src/hooks.js";
 import pushDirectPayload from "../fixtures/push.direct.json" with {type: "json"};
+import pushOnPushPayload from "../fixtures/push.on_push.json" with {type: "json"};
 import {DIRECT_PUSH, hooksYaml, REPO, resetDb, seedHooks, silentLog} from "./helpers.js";
 
 // The push webhook end to end against real Postgres: hooks snapshot, run claiming and dedupe, run records and
@@ -78,7 +79,7 @@ function mockGitHub(opts: { pullsForCommit?: unknown[] } = {}): GitHubMock {
     return seen;
 }
 
-async function receivePush(payload = pushDirectPayload) {
+async function receivePush(payload: Record<string, any> = pushDirectPayload) {
     const probot = new Probot({
         appId: 123,
         privateKey,
@@ -88,6 +89,8 @@ async function receivePush(payload = pushDirectPayload) {
     await probot.load(myProbotApp);
     await probot.receive({name: "push", id: "1", payload: JSON.parse(JSON.stringify(payload))} as any);
 }
+
+afterAll(() => db.dispose());
 
 describe("direct push webhook against Postgres", () => {
     beforeEach(async () => {
@@ -99,8 +102,6 @@ describe("direct push webhook against Postgres", () => {
     afterEach(() => {
         nock.cleanAll();
     });
-
-    afterAll(() => db.dispose());
 
     it("dispatches an allow-listed direct push once and records it as a push run", async () => {
         const gh = mockGitHub();
@@ -188,5 +189,77 @@ describe("direct push webhook against Postgres", () => {
 
         expect(gh.dispatches).toHaveLength(0);
         expect(await gha_workflow_runs(db).count({repo_full_name: REPO})).toBe(0);
+    });
+});
+
+const AGENT_ON_PUSH = `
+moduleName: example-app
+teamNamespace: platform
+
+onPush:
+  - name: agent-ci
+    pipelineRef:
+      name: deploy
+    pipelineRunValues:
+      params:
+        COMMAND: make test
+    triggerConditions:
+      branchMatchesAny:
+        - "agent/*"
+      anyOf:
+        - pusherIsAny:
+            - agent-bot
+`;
+
+describe("onPush webhook against Postgres", () => {
+    beforeEach(async () => {
+        nock.disableNetConnect();
+        await resetDb();
+        await seedHooks(AGENT_ON_PUSH, {branchHeadSha: BEFORE});
+    });
+
+    afterEach(() => {
+        nock.cleanAll();
+    });
+
+    it("dispatches a trusted onPush hook once and dedupes redelivery", async () => {
+        const gh = mockGitHub();
+        nock(API).persist().get("/app").reply(200, {id: 123, slug: "example-app", name: "example-app"});
+        await receivePush(pushOnPushPayload);
+        await receivePush(pushOnPushPayload);
+
+        expect(gh.dispatches).toHaveLength(1);
+        expect(gh.dispatches[0].ref).toBe("main");
+        expect(gh.dispatches[0].inputs.PIPELINE_NAME).toBe(`platform-example-app-agent-ci-${AFTER}`);
+        expect(JSON.parse(gh.dispatches[0].inputs.SERIALIZED_VARIABLES)).toMatchObject({
+            COMMAND: "make test",
+            PR_NUMBER: "",
+            PR_ACTION: "push",
+            PUSH_PUSHER: "agent-bot",
+            PUSH_BRANCH: "agent/x",
+            PUSH_AFTER_SHA: AFTER,
+            TRIGGER_EVENT: "push",
+            HOOK_CONFIG: "trusted",
+            CONCURRENCY_KEY: "platform-example-app-agent-ci-agent/x",
+        });
+        expect(gh.checkCreates.map(c => c.name)).toEqual(["push-status", "push-status"]);
+        expect(gh.checkCreates[0].head_sha).toBe(AFTER);
+        expect(gh.checkCreates[0].output.text).toContain("- agent-ci: entry 1: pusher agent-bot");
+        expect(JSON.stringify(gh.checkUpdates.at(-1))).toContain("Already triggered by an earlier delivery of this push.");
+
+        const rows = await gha_workflow_runs(db).find({repo_full_name: REPO}).all();
+        expect(rows).toHaveLength(1);
+        expect(rows[0]).toMatchObject({
+            name: "platform-example-app-agent-ci",
+            pr_number: null,
+            trigger_event: "push",
+            branch: "agent/x",
+            head_sha: AFTER,
+            merge_commit_sha: AFTER,
+            hook: "onPush",
+            hook_config: "trusted",
+            pr_check_id: 7n,
+            workflow_run_id: 9001n,
+        });
     });
 });
