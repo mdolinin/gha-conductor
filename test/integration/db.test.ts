@@ -90,6 +90,13 @@ describe("workflow run records in Postgres", () => {
         expect(rows[0].hook_config).toBe("trusted");
     });
 
+    it("rejects a hook_config other than trusted or draft", async () => {
+        await expect(hooks.createNewRun("p", SHA, SHA, "deploy", {}, null, 7, "onPush", REPO, false, "push", "x" as any))
+            .rejects.toThrow(/gha_workflow_runs_hook_config_check/);
+        await hooks.createNewRun("p", SHA, SHA, "deploy", {}, null, 7, "onPush", REPO, false, "push", "draft");
+        expect(await gha_workflow_runs(db).count({repo_full_name: REPO})).toBe(1);
+    });
+
     it("claimRun claims a commit once per branch", async () => {
         expect(await hooks.claimRun(run(), "main")).not.toBeNull();
         expect(await hooks.claimRun(run(), "main")).toBeNull();
