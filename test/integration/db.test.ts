@@ -52,6 +52,23 @@ describe("direct push hooks in Postgres", () => {
     });
 });
 
+describe("onPush hooks in Postgres", () => {
+    beforeEach(resetDb);
+
+    it("stores an onPush row with push_trigger_conditions JSONB", async () => {
+        const conditions = {branchMatchesAny: ["agent/*"], anyOf: [{pusherIsAny: ["agent-bot"]}]};
+        await gha_hooks(db).insert({
+            repo_full_name: REPO, branch: "main", hook: "onPush", hook_name: "push-deploy", pipeline_name: "deploy",
+            pipeline_unique_prefix: "p", pipeline_params: {}, file_changes_matcher: "",
+            push_trigger_conditions: conditions,
+        });
+        const rows = await gha_hooks(db).find({repo_full_name: REPO}).all();
+        expect(rows).toHaveLength(1);
+        expect(rows[0].hook).toBe("onPush");
+        expect(rows[0].push_trigger_conditions).toEqual(conditions);
+    });
+});
+
 describe("workflow run records in Postgres", () => {
     const hooks = new Hooks(silentLog);
     // a direct-push record, or with a PR number the record the PR merge path builds
@@ -65,6 +82,12 @@ describe("workflow run records in Postgres", () => {
         const pr = await hooks.createNewRun("p", SHA, SHA, "deploy", {}, 12, 8, "onBranchMerge", REPO);
         const rows = await gha_workflow_runs(db).find({repo_full_name: REPO}).orderByAsc("id").all();
         expect(rows.map(r => [r.id, r.pr_number, r.trigger_event])).toEqual([[push.id, null, "push"], [pr.id, 12, "pull_request"]]);
+    });
+
+    it("defaults hook_config to trusted", async () => {
+        await hooks.createNewRun("p", SHA, SHA, "deploy", {}, null, 7, "onBranchMerge", REPO, false, "push");
+        const rows = await gha_workflow_runs(db).find({repo_full_name: REPO}).all();
+        expect(rows[0].hook_config).toBe("trusted");
     });
 
     it("claimRun claims a commit once per branch", async () => {

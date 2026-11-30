@@ -460,7 +460,7 @@ export class Hooks {
                        workflowRunInputs: Record<string, string>,
                        prNumber: number | null,
                        prCheckId: number,
-                       hookType: "onBranchMerge" | "onPullRequest" | "onPullRequestClose" | "onSlashCommand",
+                       hookType: HookType,
                        repoFullName: string,
                        withError: boolean = false,
                        triggerEvent: TriggerEvent = "pull_request"
@@ -477,7 +477,7 @@ export class Hooks {
                            workflowRunInputs: Record<string, string>,
                            prNumber: number | null,
                            prCheckId: number,
-                           hookType: "onBranchMerge" | "onPullRequest" | "onPullRequestClose" | "onSlashCommand",
+                           hookType: HookType,
                            repoFullName: string,
                            withError: boolean,
                            triggerEvent: TriggerEvent

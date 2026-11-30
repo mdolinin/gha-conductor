@@ -2,6 +2,7 @@ import type {components as webhooks} from "@octokit/openapi-webhooks-types";
 import {Logger, ProbotOctokit} from "probot";
 import type {RestEndpointMethodTypes} from "@octokit/plugin-rest-endpoint-methods";
 import db, {gha_workflow_runs} from "./db/database.js";
+import type {HookType} from "./__generated__/_enums.js";
 import {GhaWorkflowRuns} from "./__generated__/index.js";
 import {anyOf, not} from "@databases/pg-typed";
 import {TriggeredWorkflow} from "./hooks.js";
@@ -96,7 +97,7 @@ export class GhaChecks {
         return prNumber === null ? `push ${sha}` : `${prefix}${prNumber}`;
     }
 
-    private hookToCheckName(hookType: "onBranchMerge" | "onPullRequest" | "onPullRequestClose" | "onSlashCommand", triggerEvent: TriggerEvent = "pull_request") {
+    private hookToCheckName(hookType: HookType, triggerEvent: TriggerEvent = "pull_request") {
         if (triggerEvent === "push") {
             return PRCheckName.PushStatus;
         }
@@ -109,6 +110,8 @@ export class GhaChecks {
                 return PRCheckName.PRClose;
             case "onSlashCommand":
                 return PRCheckName.PRSlashCommand;
+            case "onPush":
+                return PRCheckName.PushStatus;
         }
     }
 
@@ -116,7 +119,7 @@ export class GhaChecks {
         number: number | null;
         head: { sha: string };
         base: { repo: { name: string; owner: { login: string } } }
-    }, hookType: "onBranchMerge" | "onPullRequest" | "onPullRequestClose" | "onSlashCommand", merge_commit_sha: string, triggerEvent: TriggerEvent = "pull_request") {
+    }, hookType: HookType, merge_commit_sha: string, triggerEvent: TriggerEvent = "pull_request") {
         const checkName = this.hookToCheckName(hookType, triggerEvent);
         const sha = hookType === "onBranchMerge" ? merge_commit_sha : pull_request.head.sha;
         const label = this.targetLabel(pull_request.number, sha);
@@ -150,7 +153,7 @@ export class GhaChecks {
         number: number | null;
         head: { sha: string };
         base: { repo: { name: string; owner: { login: string } } }
-    }, hookType: "onBranchMerge" | "onPullRequest" | "onPullRequestClose" | "onSlashCommand", merge_commit_sha: string, erroredWorkflow: TriggeredWorkflow) {
+    }, hookType: HookType, merge_commit_sha: string, erroredWorkflow: TriggeredWorkflow) {
         const {checkName} = this.parseHeadShaFromJobName(erroredWorkflow.name);
         this.log.info(`Creating ${checkName} check for ${pull_request.base.repo.owner.login}/${pull_request.base.repo.name}#${this.targetLabel(pull_request.number, pull_request.head.sha, "")}`);
         const sha = hookType === "onBranchMerge" ? merge_commit_sha : pull_request.head.sha;
@@ -217,7 +220,7 @@ export class GhaChecks {
         checkRunId: number;
         checkName: string,
         checkRunUrl: string,
-        hookType: "onBranchMerge" | "onPullRequest" | "onPullRequestClose" | "onSlashCommand"
+        hookType: HookType
     }, summary?: string) {
         this.log.info(`Update ${prCheck.checkName} check for ${pull_request.base.repo.owner.login}/${pull_request.base.repo.name}#${this.targetLabel(pull_request.number, pull_request.head.sha, "")}`);
         const params: RestEndpointMethodTypes["checks"]["update"]["parameters"] = {
@@ -285,7 +288,7 @@ export class GhaChecks {
         checkRunId: number;
         checkName: string,
         checkRunUrl: string,
-        hookType: "onBranchMerge" | "onPullRequest" | "onPullRequestClose" | "onSlashCommand"
+        hookType: HookType
     }, erroredWorkflows: TriggeredWorkflow[]) {
         this.log.info(`Update ${prCheck.checkName} check for ${pull_request.base.repo.owner.login}/${pull_request.base.repo.name}#${this.targetLabel(pull_request.number, pull_request.head.sha, "")}`);
         let summary = "❌Errored workflows:\n"
@@ -353,7 +356,7 @@ export class GhaChecks {
         checkRunId: number;
         checkName: string,
         checkRunUrl: string,
-        hookType: "onBranchMerge" | "onPullRequest" | "onPullRequestClose" | "onSlashCommand"
+        hookType: HookType
     }) {
         this.log.info(`Update ${prCheck.checkName} check for ${pull_request.base.repo.owner.login}/${pull_request.base.repo.name}#${this.targetLabel(pull_request.number, pull_request.head.sha, "")}`);
         const workflowRuns = await gha_workflow_runs(db).find({
