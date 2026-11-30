@@ -53,7 +53,16 @@ function evalLists(lists: PushConditionLists, facts: PushFacts): {matched: strin
     return {matched, missed};
 }
 
+/** True when the lists carry a pusher or commit message condition, the gate every onPush hook needs. */
+function isGated(lists: PushConditionLists): boolean {
+    return lists.pusherIsAny !== undefined || lists.commitMessageContainsAny !== undefined;
+}
+
 export function evaluatePushConditions(conds: OnPushTriggerConditions, facts: PushFacts): PushVerdict {
+    // fail closed even if the schema let it through: branch and file conditions alone never fire a hook
+    if (!isGated(conds) && !(conds.anyOf && conds.anyOf.length > 0 && conds.anyOf.every(isGated))) {
+        return {fired: false, reason: "no pusher or commit message condition"};
+    }
     if (!conds.branchMatchesAny.some(p => minimatch(facts.branch, p, {dot: true}))) {
         return {fired: false, reason: `branchMatchesAny: branch ${facts.branch} matches none of ${conds.branchMatchesAny.join(", ")}`};
     }

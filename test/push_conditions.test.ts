@@ -90,12 +90,12 @@ describe("evaluatePushConditions", () => {
     });
 
     test("file condition uses dot files", () => {
-        const c: OnPushTriggerConditions = {branchMatchesAny: ["main"], anyOf: [{fileChangesMatchAny: [".github/**"]}]};
+        const c: OnPushTriggerConditions = {branchMatchesAny: ["main"], anyOf: [{fileChangesMatchAny: [".github/**"], pusherIsAny: ["alice"]}]};
         expect(evaluatePushConditions(c, facts({files: [".github/x.yaml"]})).fired).toBe(true);
     });
 
     test("without anyOf only top-level conditions apply", () => {
-        expect(evaluatePushConditions({branchMatchesAny: ["release/*"]}, facts({branch: "release/1"})).fired).toBe(true);
+        expect(evaluatePushConditions({branchMatchesAny: ["release/*"], pusherIsAny: ["alice"]}, facts({branch: "release/1"})).fired).toBe(true);
     });
 
     test("top-level non-branch lists constrain too", () => {
@@ -114,8 +114,27 @@ describe("evaluatePushConditions", () => {
     });
 
     test("empty anyOf entry never fires", () => {
-        const v = evaluatePushConditions({branchMatchesAny: ["main"], anyOf: [{}]}, facts());
+        const v = evaluatePushConditions({branchMatchesAny: ["main"], pusherIsAny: ["alice"], anyOf: [{}]}, facts());
         expect(v.fired).toBe(false);
         expect(v.reason).toContain("entry 1: no conditions");
+    });
+
+    test("never fires without a pusher or commit message gate, even if the schema let it through", () => {
+        const reason = "no pusher or commit message condition";
+        const branchOnly = evaluatePushConditions({branchMatchesAny: ["main"]}, facts());
+        expect(branchOnly).toEqual({fired: false, reason});
+        const fileOnly = evaluatePushConditions({branchMatchesAny: ["main"], fileChangesMatchAny: ["apps/**"]}, facts({files: [file]}));
+        expect(fileOnly).toEqual({fired: false, reason});
+        // one ungated entry makes the whole hook ungated when the top level has no gate either
+        const partly = evaluatePushConditions({branchMatchesAny: ["main"], anyOf: [
+            {pusherIsAny: ["release-bot"]},
+            {fileChangesMatchAny: ["apps/**"]},
+        ]}, facts({pusher: "release-bot", files: [file]}));
+        expect(partly).toEqual({fired: false, reason});
+        // a top-level gate covers every entry
+        const topGated = evaluatePushConditions({branchMatchesAny: ["main"], pusherIsAny: ["release-bot"], anyOf: [
+            {fileChangesMatchAny: ["apps/**"]},
+        ]}, facts({pusher: "release-bot", files: [file]}));
+        expect(topGated.fired).toBe(true);
     });
 });
