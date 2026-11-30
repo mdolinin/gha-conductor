@@ -254,7 +254,7 @@ ${branches.map(b => `        - "${b}"`).join("\n")}
                 {[urlOf(PATH)]: draftYaml()});
             const result = await build(octokit);
             expect(octokit.rest.repos.compareCommitsWithBasehead).toHaveBeenCalledWith(
-                expect.objectContaining({owner: "org", repo: "example-app", basehead: `main...${AFTER}`}));
+                expect.objectContaining({owner: "org", repo: "example-app", basehead: `main...${AFTER}`, per_page: 1}));
             expect(result.annotations).toEqual([]);
             expect([...result.overriddenPaths]).toEqual([PATH]);
             expect(result.drafts).toHaveLength(1);

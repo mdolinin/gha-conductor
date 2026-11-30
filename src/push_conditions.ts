@@ -58,6 +58,21 @@ function isGated(lists: PushConditionLists): boolean {
     return lists.pusherIsAny !== undefined || lists.commitMessageContainsAny !== undefined;
 }
 
+/**
+ * False when the hook can't fire for this branch and pusher, whatever the push's files and messages are. It needs
+ * no GitHub calls, so a push can drop most hooks before its changes are looked up. True never means it fires.
+ */
+export function couldFire(conds: OnPushTriggerConditions, branch: string, pusher: string): boolean {
+    if (!conds.branchMatchesAny.some(p => minimatch(branch, p, {dot: true}))) {
+        return false;
+    }
+    const pusherOk = (lists: PushConditionLists) => !lists.pusherIsAny || lists.pusherIsAny.includes(pusher);
+    if (!pusherOk(conds)) {
+        return false;
+    }
+    return !conds.anyOf || conds.anyOf.length === 0 || conds.anyOf.some(pusherOk);
+}
+
 export function evaluatePushConditions(conds: OnPushTriggerConditions, facts: PushFacts): PushVerdict {
     // fail closed even if the schema let it through: branch and file conditions alone never fire a hook
     if (!isGated(conds) && !(conds.anyOf && conds.anyOf.length > 0 && conds.anyOf.every(isGated))) {

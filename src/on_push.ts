@@ -94,7 +94,8 @@ export class OnPush {
         }
         let files: DiffEntry[];
         try {
-            const {data} = await octokit.rest.repos.compareCommitsWithBasehead({owner, repo, basehead: `${defaultBranch}...${after}`});
+            // per_page only pages the commits; the first page still lists every changed file of the comparison
+            const {data} = await octokit.rest.repos.compareCommitsWithBasehead({owner, repo, basehead: `${defaultBranch}...${after}`, per_page: 1});
             files = data.files ?? [];
             if (files.length >= COMPARE_FILES_LIMIT) {
                 this.log.warn(`Compare ${defaultBranch}...${after} in ${owner}/${repo} returned ${files.length} files, the API's limit `

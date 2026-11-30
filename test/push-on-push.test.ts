@@ -385,7 +385,7 @@ describe("trusted onPush triggers", () => {
         findTrustedHooksMock.mockResolvedValue([
             onPushHook(),
             onPushHook({hook_name: "release", pipeline_unique_prefix: "platform-example-app-release",
-                push_trigger_conditions: {branchMatchesAny: ["release/*"], pusherIsAny: ["agent-bot"]}}),
+                push_trigger_conditions: {branchMatchesAny: ["agent/*"], pusherIsAny: ["agent-bot"], commitMessageContainsAny: ["[release]"]}}),
         ]);
         createPRCheckMock.mockImplementation(function (this: GhaChecks, ...args: Parameters<GhaChecks["createPRCheck"]>) {
             return realCreatePRCheck.apply(this, args);
@@ -405,17 +405,48 @@ describe("trusted onPush triggers", () => {
         expect(created[0].output.text).toContain("### Triggered");
         expect(created[0].output.text).toContain("- agent-ci: branch agent/x, pusher agent-bot");
         expect(created[0].output.text).toContain("### Not triggered");
-        expect(created[0].output.text).toContain("- release: branchMatchesAny: branch agent/x matches none of release/*");
+        expect(created[0].output.text).toContain("- release: top-level miss: commitMessageContainsAny");
         expect(triggeredOf(0).map(h => h.hook_name)).toStrictEqual(["agent-ci"]);
     }, timeout);
 
     it("no trusted hook fired creates no check", async () => {
-        findTrustedHooksMock.mockResolvedValue([onPushHook({push_trigger_conditions: {branchMatchesAny: ["release/*"], pusherIsAny: ["agent-bot"]}})]);
+        findTrustedHooksMock.mockResolvedValue([onPushHook({push_trigger_conditions: {branchMatchesAny: ["agent/*"], commitMessageContainsAny: ["[never]"]}})]);
         nockPush();
         await probot.receive({name: "push", payload: pushOnPushPayload});
         expect(collectChangesMock).toHaveBeenCalledTimes(1);
         expect(createPRCheckMock).not.toHaveBeenCalled();
         expect(runWorkflowForContextMock).not.toHaveBeenCalled();
+    }, timeout);
+
+    it.each([
+        ["the branch", {branchMatchesAny: ["release/*"], pusherIsAny: ["agent-bot"]}],
+        ["the top-level pusher", {branchMatchesAny: ["agent/*"], pusherIsAny: ["someone-else"]}],
+        ["every anyOf pusher", {branchMatchesAny: ["agent/*"], anyOf: [{pusherIsAny: ["a"]}, {pusherIsAny: ["b"], commitMessageContainsAny: ["x"]}]}],
+    ])("a hook that can't match %s costs no change or PR lookups", async (_, conditions) => {
+        findTrustedHooksMock.mockResolvedValue([onPushHook({push_trigger_conditions: conditions})]);
+        nockPush(null);
+        await probot.receive({name: "push", payload: pushOnPushPayload});
+        expect(collectChangesMock).not.toHaveBeenCalled();
+        expect(isPullRequestMergeMock).not.toHaveBeenCalled();
+        expect(createPRCheckMock).not.toHaveBeenCalled();
+        expect(runWorkflowForContextMock).not.toHaveBeenCalled();
+    }, timeout);
+
+    it("a draft that can't match the branch costs no change or PR lookups", async () => {
+        findTrustedHooksMock.mockResolvedValue([]);
+        const draft = onPushHook({branch: "agent/x", push_trigger_conditions: {branchMatchesAny: ["main"], pusherIsAny: ["agent-bot"]}});
+        const buildSpy = vi.spyOn(OnPush.prototype, "buildDraftCandidates")
+            .mockResolvedValue({drafts: [draft], overriddenPaths: new Set([".gha.yaml"]), annotations: []});
+        try {
+            nockPush(null);
+            await probot.receive({name: "push", payload: pushOnPushPayload});
+            expect(buildSpy).toHaveBeenCalledTimes(1);
+            expect(collectChangesMock).not.toHaveBeenCalled();
+            expect(isPullRequestMergeMock).not.toHaveBeenCalled();
+            expect(createPRCheckMock).not.toHaveBeenCalled();
+        } finally {
+            buildSpy.mockRestore();
+        }
     }, timeout);
 
     it("push-status creation failure dispatches nothing", async () => {

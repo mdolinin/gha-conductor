@@ -1,5 +1,5 @@
 import {describe, expect, test} from "vitest";
-import {evaluatePushConditions, OnPushTriggerConditions, PushFacts} from "../src/push_conditions.js";
+import {couldFire, evaluatePushConditions, OnPushTriggerConditions, PushFacts} from "../src/push_conditions.js";
 
 const conds: OnPushTriggerConditions = {
     branchMatchesAny: ["main"],
@@ -136,5 +136,34 @@ describe("evaluatePushConditions", () => {
             {fileChangesMatchAny: ["apps/**"]},
         ]}, facts({pusher: "release-bot", files: [file]}));
         expect(topGated.fired).toBe(true);
+    });
+});
+
+describe("couldFire", () => {
+    test("false when the branch matches no pattern", () => {
+        expect(couldFire(conds, "feature/x", "release-bot")).toBe(false);
+    });
+
+    test("false when the top-level pusher list excludes the pusher", () => {
+        expect(couldFire({branchMatchesAny: ["main"], pusherIsAny: ["release-bot"]}, "main", "alice")).toBe(false);
+        expect(couldFire({branchMatchesAny: ["main"], pusherIsAny: ["release-bot"]}, "main", "release-bot")).toBe(true);
+    });
+
+    test("false only when every anyOf entry excludes the pusher", () => {
+        const onlyBots: OnPushTriggerConditions = {branchMatchesAny: ["main"], anyOf: [{pusherIsAny: ["a"]}, {pusherIsAny: ["b"]}]};
+        expect(couldFire(onlyBots, "main", "alice")).toBe(false);
+        expect(couldFire(onlyBots, "main", "b")).toBe(true);
+        // an entry without a pusher list can still match on message or files
+        expect(couldFire(conds, "main", "alice")).toBe(true);
+    });
+
+    test("never stricter than evaluatePushConditions", () => {
+        for (const pusher of ["alice", "release-bot"]) {
+            for (const f of [facts({pusher}), facts({pusher, messages: [msg], files: [file]})]) {
+                if (evaluatePushConditions(conds, f).fired) {
+                    expect(couldFire(conds, f.branch, f.pusher)).toBe(true);
+                }
+            }
+        }
     });
 });

@@ -5,7 +5,7 @@ import {DispatchContext, HookConfig, Hooks, TriggeredWorkflow} from "./hooks.js"
 import {DirectPush, PushChanges} from "./direct_push.js";
 import {OnPush, PushCandidate} from "./on_push.js";
 import {PushReplay} from "./push_replay.js";
-import type {PushFacts} from "./push_conditions.js";
+import {couldFire, type PushFacts} from "./push_conditions.js";
 import {GhaChecks, PRCheckAction, PRCheckName} from "./gha_checks.js";
 import type {components as webhooks} from "@octokit/openapi-webhooks-types";
 import {minimatch} from "minimatch";
@@ -288,6 +288,10 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
                                         trustedSnapshot: GhaHook[]): Promise<OnPushCandidates> {
         const payload = context.payload;
         const none: OnPushCandidates = {candidates: [], draftAnnotations: [], overriddenPaths: new Set()};
+        const pusher = payload.sender?.login ?? "";
+        // drop hooks that can't fire for this branch and pusher before any GitHub call is spent on them
+        const mayFire = (hooksList: GhaHook[]) => hooksList.filter(hook =>
+            hook.push_trigger_conditions !== undefined && couldFire(hook.push_trigger_conditions, branch, pusher));
         try {
             if (!await onPush.hasHooksForBranch(repoFullName, defaultBranch)) {
                 // for a push to the default branch the snapshot is empty, so this only serves later pushes
@@ -296,15 +300,16 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
             }
             if (branch === defaultBranch) {
                 const owner = payload.repository.owner?.login;
-                if (trustedSnapshot.length === 0 || !owner) {
+                const possible = mayFire(trustedSnapshot);
+                if (possible.length === 0 || !owner) {
                     return none;
                 }
                 const kept = await directPush.dropNewerThanBefore(context.octokit, owner, payload.repository.name,
-                    groupByPrefix(trustedSnapshot), payload.before, payload.after);
+                    groupByPrefix(possible), payload.before, payload.after);
                 // a push to the default branch never uses drafts
                 return {...none, candidates: [...kept.values()].flat().map(hook => ({hook, config: "trusted" as const}))};
             }
-            const trusted = await onPush.findTrustedHooks(repoFullName, defaultBranch);
+            const trusted = mayFire(await onPush.findTrustedHooks(repoFullName, defaultBranch));
             const owner = payload.repository.owner?.login;
             if (!owner) {
                 return {...none, candidates: trusted.map(hook => ({hook, config: "trusted" as const}))};
@@ -326,7 +331,7 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
             return {
                 candidates: [
                     ...trustedCandidates,
-                    ...drafts.map(hook => ({hook, config: "draft" as const})),
+                    ...mayFire(drafts).map(hook => ({hook, config: "draft" as const})),
                 ],
                 draftAnnotations: annotations,
                 overriddenPaths,
