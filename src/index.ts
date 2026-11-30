@@ -1,5 +1,5 @@
 import {ApplicationFunctionOptions, Context, Probot, ProbotOctokit} from "probot";
-import {GhaHook, GhaLoader} from "./gha_loader.js";
+import {GhaHook, GhaLoader, GhaYamlAnnotation} from "./gha_loader.js";
 import {GhaReply} from "./gha_reply.js";
 import {DispatchContext, HookConfig, Hooks, TriggeredWorkflow} from "./hooks.js";
 import {DirectPush, PushChanges} from "./direct_push.js";
@@ -137,9 +137,10 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
             : "";
         await reloadHooksOnPush(context, repoFullName);
         const lookups = sharedPushLookups(context, repoFullName);
-        const onPushCandidates = onPushEligible && !trustedSnapshotFailed
+        const onPushCandidates: OnPushCandidates = onPushEligible && !trustedSnapshotFailed
             ? await findOnPushCandidates(context, repoFullName, pushBranch, defaultBranch, trustedSnapshot)
-            : [];
+            : {candidates: [], draftAnnotations: []};
+        const onPushWork = onPushCandidates.candidates.length > 0 || onPushCandidates.draftAnnotations.length > 0;
         // a direct-push failure still propagates, but only after the independent onPush path had its turn
         let directPushFailure: { error: unknown } | undefined;
         if (directPushEligible && snapshot.size > 0) {
@@ -149,10 +150,10 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
                 directPushFailure = {error};
             }
         }
-        if (onPushEligible && !trustedSnapshotFailed && onPushCandidates.length === 0) {
+        if (onPushEligible && !trustedSnapshotFailed && !onPushWork) {
             app.log.info(`No onPush candidates for push ${context.payload.after} to ${pushBranch} in ${repoFullName}`);
         }
-        if (onPushEligible && onPushCandidates.length > 0) {
+        if (onPushEligible && onPushWork) {
             try {
                 const onPushExtension = pushBranch === defaultBranch
                     ? workflowFileExtension
@@ -264,15 +265,23 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
         return appBotLogin;
     }
 
+    interface OnPushCandidates {
+        candidates: PushCandidate[];
+        /** validation failures of the pushed branch's changed hooks files, reported on push-status (draft) */
+        draftAnnotations: GhaYamlAnnotation[];
+    }
+
     /**
      * onPush candidates of a push. Trusted ones come from the default branch: for a push to it, the pre-push
      * snapshot minus hooks cached at or after this push; for any other branch, its current rows (the push can't
-     * change them). A default branch without rows is loaded first. Drafts (the branch's own changed hooks files)
-     * extend this list. Never throws: on error it logs and returns no candidates.
+     * change them). A default branch without rows is loaded first. For any other branch, its own changed hooks
+     * files override the trusted hooks from those paths, and their onPush hooks are added as drafts of that
+     * branch. Never throws: on error it logs and returns no candidates.
      */
     async function findOnPushCandidates(context: PushContext, repoFullName: string, branch: string, defaultBranch: string,
-                                        trustedSnapshot: GhaHook[]): Promise<PushCandidate[]> {
+                                        trustedSnapshot: GhaHook[]): Promise<OnPushCandidates> {
         const payload = context.payload;
+        const none: OnPushCandidates = {candidates: [], draftAnnotations: []};
         try {
             if (!await onPush.hasHooksForBranch(repoFullName, defaultBranch)) {
                 // for a push to the default branch the snapshot is empty, so this only serves later pushes
@@ -280,27 +289,40 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
                 await ghaLoader.loadAllGhaYamlForBranchIfNew(context.octokit, repoFullName, defaultBranch, hooksFileName);
                 app.log.info(`Loaded gha hooks of default branch ${defaultBranch} in repo ${repoFullName} for onPush hooks`);
             }
-            let trusted: GhaHook[];
             if (branch === defaultBranch) {
                 const owner = payload.repository.owner?.login;
                 if (trustedSnapshot.length === 0 || !owner) {
-                    return [];
+                    return none;
                 }
                 const kept = await directPush.dropNewerThanBefore(context.octokit, owner, payload.repository.name,
                     groupByPrefix(trustedSnapshot), payload.before, payload.after);
-                trusted = [...kept.values()].flat();
-            } else {
-                trusted = await onPush.findTrustedHooks(repoFullName, defaultBranch);
+                // a push to the default branch never uses drafts
+                return {candidates: [...kept.values()].flat().map(hook => ({hook, config: "trusted" as const})), draftAnnotations: []};
             }
-            return trusted.map(hook => ({hook, config: "trusted" as const}));
+            const trusted = await onPush.findTrustedHooks(repoFullName, defaultBranch);
+            const owner = payload.repository.owner?.login;
+            if (!owner) {
+                return {candidates: trusted.map(hook => ({hook, config: "trusted" as const})), draftAnnotations: []};
+            }
+            const hooksFileName = await getHooksFileNameFromConfig(context, repoFullName);
+            const {drafts, overriddenPaths, annotations} = await onPush.buildDraftCandidates(context.octokit, owner,
+                payload.repository.name, defaultBranch, branch, payload.after, hooksFileName, ghaLoader);
+            const kept = trusted.filter(hook => !hook.path_to_gha_yaml || !overriddenPaths.has(hook.path_to_gha_yaml));
+            return {
+                candidates: [
+                    ...kept.map(hook => ({hook, config: "trusted" as const})),
+                    ...drafts.map(hook => ({hook, config: "draft" as const})),
+                ],
+                draftAnnotations: annotations,
+            };
         } catch (e) {
             app.log.error(e, `Failed to find onPush hooks for push ${payload.after} to ${branch} in repo ${repoFullName}. No onPush hooks will be triggered`);
-            return [];
+            return none;
         }
     }
 
     async function triggerOnPushHooks(context: PushContext, repoFullName: string, branch: string, pusher: string,
-                                      candidates: PushCandidate[], workflowFileExtension: string, lookups: PushLookups) {
+                                      {candidates, draftAnnotations}: OnPushCandidates, workflowFileExtension: string, lookups: PushLookups) {
         const payload = context.payload;
         const owner = payload.repository.owner?.login;
         if (!owner) {
@@ -325,6 +347,19 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
         const ctx = pushDispatchContext(payload, owner, repo, branch, pusher);
         await dispatchOnPushHooks(context.octokit, repoFullName, target, ctx, "trusted",
             candidates.filter(c => c.config === "trusted"), facts, workflowFileExtension);
+        if (draftAnnotations.length > 0) {
+            // invalid hooks files on the branch: report them on the draft check; no draft runs for this push
+            const check = await checks.createPRCheck(context.octokit, target, "onPush", after, "push", "draft",
+                "Invalid hooks files on this branch; no draft hooks ran for this push.");
+            if (check.checkRunId === 0) {
+                app.log.warn(`Failed to create ${check.checkName} check for push ${after} to ${branch} in repo ${repoFullName}`);
+                return;
+            }
+            await checks.updatePRCheckWithAnnotations(context.octokit, target, check, draftAnnotations);
+            return;
+        }
+        await dispatchOnPushHooks(context.octokit, repoFullName, target, ctx, "draft",
+            candidates.filter(c => c.config === "draft"), facts, workflowFileExtension);
     }
 
     /** Evaluates one config's candidates; fired hooks get one check (reasons in output.text) and are dispatched. */

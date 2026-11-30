@@ -1,7 +1,7 @@
 import {vi, describe, beforeEach, expect, it} from "vitest";
 import {Logger} from "probot";
 import {OnPush, PushCandidate} from "../src/on_push.js";
-import {GhaHook} from "../src/gha_loader.js";
+import {GhaHook, GhaLoader} from "../src/gha_loader.js";
 
 const findAllMock = vi.fn();
 const findMock = vi.fn().mockImplementation(() => ({all: findAllMock}));
@@ -148,6 +148,157 @@ describe("OnPush", () => {
             const text = onPush.formatReasons({fired: [], skipped: ev.skipped}, "trusted");
             expect(text).not.toContain("Triggered");
             expect(text).toContain("Not triggered");
+        });
+    });
+
+    describe("buildDraftCandidates", () => {
+        const PATH = "apps/example-app/.gha.yaml";
+        const AFTER = "2".repeat(40);
+        const urlOf = (path: string) => `https://api.github.com/repos/org/example-app/contents/${path}?ref=${AFTER}`;
+        const draftYaml = (branches = ["agent/*"], command = "make draft") => `
+moduleName: example-app
+teamNamespace: platform
+
+onPullRequest:
+  - name: pr-ci
+    pipelineRef:
+      name: ci
+    pipelineRunValues:
+      params: {}
+    triggerConditions:
+      fileChangesMatchAny:
+        - "apps/example-app/**"
+
+onPush:
+  - name: agent-ci
+    pipelineRef:
+      name: deploy
+      ref: release
+    pipelineRunValues:
+      params:
+        COMMAND: ${command}
+    triggerConditions:
+      branchMatchesAny:
+${branches.map(b => `        - "${b}"`).join("\n")}
+      pusherIsAny:
+        - agent-bot
+`;
+        const fakeOctokit = (files: Record<string, unknown>[], contents: Record<string, string>) => ({
+            rest: {repos: {compareCommitsWithBasehead: vi.fn().mockResolvedValue({data: {files}})}},
+            request: vi.fn(async (url: string) => {
+                if (!(url in contents)) {
+                    throw new Error(`404 ${url}`);
+                }
+                return {data: {content: Buffer.from(contents[url]).toString("base64")}, status: 200};
+            }),
+        });
+        const entry = (filename: string, status: string, extra: Record<string, unknown> = {}) =>
+            ({filename, status, contents_url: urlOf(filename), ...extra});
+        const build = (octokit: ReturnType<typeof fakeOctokit>, branch = "agent/x") =>
+            // @ts-ignore a partial octokit
+            onPush.buildDraftCandidates(octokit, "org", "example-app", "main", branch, AFTER, ".gha.yaml", new GhaLoader(log));
+
+        beforeEach(() => {
+            // no other hooks use the same pipeline prefix
+            findAllMock.mockResolvedValue([]);
+        });
+
+        it("parses the onPush hooks of an edited hooks file as drafts of the pushed branch", async () => {
+            const octokit = fakeOctokit([entry(PATH, "modified"), entry("apps/example-app/src/main.ts", "modified")],
+                {[urlOf(PATH)]: draftYaml()});
+            const result = await build(octokit);
+            expect(octokit.rest.repos.compareCommitsWithBasehead).toHaveBeenCalledWith(
+                expect.objectContaining({owner: "org", repo: "example-app", basehead: `main...${AFTER}`}));
+            expect(result.annotations).toEqual([]);
+            expect([...result.overriddenPaths]).toEqual([PATH]);
+            expect(result.drafts).toHaveLength(1);
+            expect(result.drafts[0]).toMatchObject({
+                repo_full_name: "org/example-app",
+                branch: "agent/x",
+                hook: "onPush",
+                hook_name: "agent-ci",
+                path_to_gha_yaml: PATH,
+                pipeline_unique_prefix: "platform-example-app-agent-ci",
+                pipeline_params: {COMMAND: "make draft"},
+                push_trigger_conditions: {branchMatchesAny: ["agent/*"], pusherIsAny: ["agent-bot"]},
+            });
+        });
+
+        it("a removed hooks file is overridden and yields no drafts", async () => {
+            const octokit = fakeOctokit([entry(PATH, "removed")], {});
+            const result = await build(octokit);
+            expect([...result.overriddenPaths]).toEqual([PATH]);
+            expect(result.drafts).toEqual([]);
+            expect(result.annotations).toEqual([]);
+            expect(octokit.request).not.toHaveBeenCalled();
+        });
+
+        it("a renamed hooks file overrides the old path and its new path's hooks become drafts", async () => {
+            const newPath = "apps/renamed-app/.gha.yaml";
+            const octokit = fakeOctokit([entry(newPath, "renamed", {previous_filename: PATH})], {[urlOf(newPath)]: draftYaml()});
+            const result = await build(octokit);
+            expect([...result.overriddenPaths].sort()).toEqual([newPath, PATH].sort());
+            expect(result.annotations).toEqual([]);
+            expect(result.drafts.map(d => d.path_to_gha_yaml)).toEqual([newPath]);
+        });
+
+        it("a schema error yields an annotation and no drafts", async () => {
+            const broken = draftYaml().replace("      pusherIsAny:", "      unknownKey: [abc]\n      pusherIsAny:");
+            const octokit = fakeOctokit([entry(PATH, "modified")], {[urlOf(PATH)]: broken});
+            const result = await build(octokit);
+            expect(result.annotations.length).toBeGreaterThan(0);
+            expect(result.annotations.every(a => a.path === PATH && a.annotation_level === "failure")).toBe(true);
+            expect(result.drafts).toEqual([]);
+            expect([...result.overriddenPaths]).toEqual([PATH]);
+        });
+
+        it("a YAML syntax error yields an annotation and no drafts", async () => {
+            const octokit = fakeOctokit([entry(PATH, "modified")], {[urlOf(PATH)]: "moduleName: [unclosed\nteamNamespace: x\n"});
+            const result = await build(octokit);
+            expect(result.annotations.length).toBeGreaterThan(0);
+            expect(result.annotations[0]).toMatchObject({path: PATH, annotation_level: "failure"});
+            expect(result.drafts).toEqual([]);
+            expect([...result.overriddenPaths]).toEqual([PATH]);
+        });
+
+        it("any invalid hooks file stops every draft of the push", async () => {
+            const other = "apps/other-app/.gha.yaml";
+            const octokit = fakeOctokit([entry(PATH, "modified"), entry(other, "added")],
+                {[urlOf(PATH)]: draftYaml(), [urlOf(other)]: "moduleName: [unclosed\n"});
+            const result = await build(octokit);
+            expect(result.annotations.map(a => a.path)).toContain(other);
+            expect(result.drafts).toEqual([]);
+            expect([...result.overriddenPaths].sort()).toEqual([other, PATH].sort());
+        });
+
+        it("a hooks file that can't be fetched is overridden, annotated and yields no drafts", async () => {
+            const octokit = fakeOctokit([entry(PATH, "modified")], {});
+            const result = await build(octokit);
+            expect([...result.overriddenPaths]).toEqual([PATH]);
+            expect(result.annotations).toEqual([expect.objectContaining({path: PATH, annotation_level: "failure"})]);
+            expect(result.drafts).toEqual([]);
+        });
+
+        it("ignores changed files that aren't hooks files", async () => {
+            const octokit = fakeOctokit([entry("apps/example-app/src/main.ts", "modified")], {});
+            const result = await build(octokit);
+            expect(result).toEqual({drafts: [], overriddenPaths: new Set(), annotations: []});
+            expect(octokit.request).not.toHaveBeenCalled();
+        });
+
+        it("never builds drafts for the default branch", async () => {
+            const octokit = fakeOctokit([entry(PATH, "modified")], {[urlOf(PATH)]: draftYaml()});
+            const result = await build(octokit, "main");
+            expect(result).toEqual({drafts: [], overriddenPaths: new Set(), annotations: []});
+            expect(octokit.rest.repos.compareCommitsWithBasehead).not.toHaveBeenCalled();
+        });
+
+        it("a failed compare logs a warning and yields nothing", async () => {
+            const octokit = fakeOctokit([], {});
+            octokit.rest.repos.compareCommitsWithBasehead.mockRejectedValue(new Error("boom"));
+            const result = await build(octokit);
+            expect(result).toEqual({drafts: [], overriddenPaths: new Set(), annotations: []});
+            expect(logMock.warn).toHaveBeenCalled();
         });
     });
 });

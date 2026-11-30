@@ -300,4 +300,88 @@ onPush:
             workflow_run_id: 9001n,
         });
     });
+
+    const OTHER_APP_ON_PUSH = AGENT_ON_PUSH.replace("moduleName: example-app", "moduleName: other-app")
+        .replace("COMMAND: make test", "COMMAND: make other");
+    // the branch's own edit of apps/example-app/.gha.yaml: same hook, a different command and a pipelineRef.ref that
+    // a draft must ignore
+    const DRAFT_ON_PUSH = `${AGENT_ON_PUSH.replace("COMMAND: make test", "COMMAND: make draft")
+        .replace("      name: deploy\n", "      name: deploy\n      ref: release\n")}
+onPullRequest: []
+`;
+
+    function mockBranchFiles(files: { filename: string, status: string, previous_filename?: string }[], contents: Record<string, string>) {
+        const scope = nock(API).persist()
+            .get("/app").reply(200, {id: 123, slug: "example-app", name: "example-app"})
+            .get(`${R}/compare/main...${AFTER}`).query(true)
+            .reply(200, {
+                status: "ahead",
+                commits: [],
+                files: files.map(f => ({...f, contents_url: `${API}${R}/contents/${f.filename}?ref=${AFTER}`})),
+            });
+        for (const [file, content] of Object.entries(contents)) {
+            scope.get(`${R}/contents/${file}`).query({ref: AFTER})
+                .reply(200, {content: Buffer.from(content).toString("base64")});
+        }
+    }
+
+    it("draft onPush run is claimed separately from trusted", async () => {
+        await seedHooks(OTHER_APP_ON_PUSH, {branchHeadSha: BEFORE, path: "apps/other-app/.gha.yaml"});
+        const gh = mockGitHub();
+        mockBranchFiles([{filename: "apps/example-app/.gha.yaml", status: "modified"}],
+            {"apps/example-app/.gha.yaml": DRAFT_ON_PUSH});
+        await receivePush(pushOnPushPayload);
+        await receivePush(pushOnPushPayload);
+
+        // the trusted hook from the untouched file runs from main; the edited file's hook runs only as a draft, on the branch
+        expect(gh.dispatches).toHaveLength(2);
+        const byName = (prefix: string) => gh.dispatches.find(d => d.inputs.PIPELINE_NAME === `${prefix}-${AFTER}`)!;
+        const trusted = byName("platform-other-app-agent-ci");
+        expect(trusted.ref).toBe("main");
+        expect(JSON.parse(trusted.inputs.SERIALIZED_VARIABLES)).toMatchObject({COMMAND: "make other", HOOK_CONFIG: "trusted"});
+        const draft = byName("platform-example-app-agent-ci");
+        expect(draft.ref).toBe("agent/x");
+        expect(JSON.parse(draft.inputs.SERIALIZED_VARIABLES)).toMatchObject({
+            COMMAND: "make draft",
+            HOOK_CONFIG: "draft",
+            PUSH_BRANCH: "agent/x",
+            CONCURRENCY_KEY: "platform-example-app-agent-ci-agent/x-draft",
+        });
+        expect(gh.checkCreates.map(c => c.name)).toEqual(["push-status", "push-status (draft)", "push-status", "push-status (draft)"]);
+        expect(gh.checkCreates[1].output.text).toContain("unmerged config on this branch");
+        expect(gh.checkCreates[1].output.text).toContain("- agent-ci: entry 1: pusher agent-bot");
+
+        const rows = await gha_workflow_runs(db).find({repo_full_name: REPO}).orderByAsc("id").all();
+        expect(rows.map(r => [r.name, r.hook_config, r.branch])).toEqual([
+            ["platform-other-app-agent-ci", "trusted", "agent/x"],
+            ["platform-example-app-agent-ci", "draft", "agent/x"],
+        ]);
+    });
+
+    it("a renamed hooks file runs its hooks as drafts without clashing with the old path's rows", async () => {
+        const gh = mockGitHub();
+        mockBranchFiles([{filename: "apps/renamed-app/.gha.yaml", status: "renamed", previous_filename: "apps/example-app/.gha.yaml"}],
+            {"apps/renamed-app/.gha.yaml": DRAFT_ON_PUSH});
+        await receivePush(pushOnPushPayload);
+
+        expect(gh.checkUpdates.flatMap(u => u.output?.annotations ?? [])).toEqual([]);
+        expect(gh.dispatches).toHaveLength(1);
+        expect(gh.dispatches[0].ref).toBe("agent/x");
+        expect(JSON.parse(gh.dispatches[0].inputs.SERIALIZED_VARIABLES)).toMatchObject({COMMAND: "make draft", HOOK_CONFIG: "draft"});
+        expect(gh.checkCreates.map(c => c.name)).toEqual(["push-status (draft)"]);
+    });
+
+    it("an invalid draft file fails push-status (draft) with annotations and dispatches nothing from it", async () => {
+        const gh = mockGitHub();
+        mockBranchFiles([{filename: "apps/example-app/.gha.yaml", status: "modified"}],
+            {"apps/example-app/.gha.yaml": "moduleName: [unclosed\n"});
+        await receivePush(pushOnPushPayload);
+
+        expect(gh.dispatches).toHaveLength(0);
+        expect(gh.checkCreates.map(c => c.name)).toEqual(["push-status (draft)"]);
+        expect(gh.checkUpdates).toHaveLength(1);
+        expect(gh.checkUpdates[0].conclusion).toBe("failure");
+        expect(gh.checkUpdates[0].output.annotations[0]).toMatchObject({path: "apps/example-app/.gha.yaml", annotation_level: "failure"});
+        expect(await gha_workflow_runs(db).count({repo_full_name: REPO})).toBe(0);
+    });
 });

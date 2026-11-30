@@ -13,6 +13,17 @@ import {GhaChecks, PRCheckName} from "../src/gha_checks.js";
 import {DirectPush} from "../src/direct_push.js";
 import {OnPush} from "../src/on_push.js";
 
+// draft validation checks pipeline prefixes against the hooks cache; no other file uses them here
+vi.mock("../src/db/database", async (importOriginal) => {
+    const mod = await importOriginal();
+    return {
+        // @ts-ignore
+        ...mod,
+        default: {},
+        gha_hooks: vi.fn(() => ({find: () => ({all: async () => []})})),
+    };
+});
+
 const privateKey = fs.readFileSync(path.join(__dirname, "fixtures/mock-cert.pem"), "utf-8");
 const API = "https://api.github.com";
 const REPO = "example-org/example-repo";
@@ -79,6 +90,7 @@ const createWorkflowRunCheckErroredMock = vi.spyOn(GhaChecks.prototype, "createW
 const updatePRCheckNoPipelinesTriggeredMock = vi.spyOn(GhaChecks.prototype, "updatePRCheckNoPipelinesTriggered");
 const updatePRCheckForAllErroredPipelinesMock = vi.spyOn(GhaChecks.prototype, "updatePRCheckForAllErroredPipelines");
 const updatePRCheckForTriggeredPipelinesMock = vi.spyOn(GhaChecks.prototype, "updatePRCheckForTriggeredPipelines");
+const updatePRCheckWithAnnotationsMock = vi.spyOn(GhaChecks.prototype, "updatePRCheckWithAnnotations");
 
 const pushCheck = {
     checkRunId: 7,
@@ -109,14 +121,18 @@ function setDefaults() {
     updatePRCheckNoPipelinesTriggeredMock.mockResolvedValue("");
     updatePRCheckForAllErroredPipelinesMock.mockResolvedValue("");
     updatePRCheckForTriggeredPipelinesMock.mockResolvedValue("");
+    updatePRCheckWithAnnotationsMock.mockResolvedValue("");
 }
 
-function nockPush(slug: string | null = "example-app") {
+function nockPush(slug: string | null = "example-app", branchFiles: Record<string, unknown>[] = []) {
     const scope = nock(API)
         .post("/app/installations/44167724/access_tokens")
         .reply(200, {token: "test", permissions: {pull_requests: "write"}})
         .get(`/repos/${REPO}/contents/.github%2Fgha-conductor-config.yaml`)
-        .reply(200, "gha_hooks_file: .gha.yaml");
+        .reply(200, "gha_hooks_file: .gha.yaml")
+        // the pushed branch's changes relative to the default branch (draft overrides)
+        .get(`/repos/${REPO}/compare/main...${AFTER}`).query(true)
+        .reply(200, {status: "ahead", commits: [], files: branchFiles});
     if (slug !== null) {
         scope.get("/app").reply(200, {id: 123, slug, name: slug});
     }
@@ -438,5 +454,196 @@ describe("trusted onPush triggers", () => {
         expect(runWorkflowForContextMock).toHaveBeenCalledTimes(1);
         expect(triggeredOf(0)).toStrictEqual([direct]);
         expect((runWorkflowForContextMock.mock.calls[0][1] as DispatchContext).hookConfig).toBeUndefined();
+    }, timeout);
+});
+
+const HOOKS_PATH = "apps/example-app/.gha.yaml";
+const OTHER_PATH = "apps/other-app/.gha.yaml";
+
+function contentsPath(file: string) {
+    return `/repos/${REPO}/contents/${file}`;
+}
+
+function diffEntry(filename: string, status: string, extra: Record<string, unknown> = {}) {
+    return {filename, status, contents_url: `${API}${contentsPath(filename)}?ref=${AFTER}`, ...extra};
+}
+
+function draftYaml(opts: { name?: string, branches?: string[], extra?: string } = {}) {
+    return `
+moduleName: example-app
+teamNamespace: platform
+
+onPullRequest: []
+
+onPush:
+  - name: ${opts.name ?? "agent-ci"}
+    pipelineRef:
+      name: deploy
+      ref: release
+    pipelineRunValues:
+      params:
+        COMMAND: make draft
+    triggerConditions:
+      branchMatchesAny:
+${(opts.branches ?? ["agent/*"]).map(b => `        - "${b}"`).join("\n")}
+${opts.extra ?? ""}      pusherIsAny:
+        - agent-bot
+`;
+}
+
+// a valid file is fetched twice, to validate and to load it; an invalid one only to validate it
+function nockContents(scope: nock.Scope, file: string, content: string, times = 2) {
+    return scope.get(contentsPath(file)).query({ref: AFTER}).times(times)
+        .reply(200, {content: Buffer.from(content).toString("base64")});
+}
+
+const draftCheck = {...pushCheck, checkRunId: 8, checkName: PRCheckName.PushStatusDraft};
+
+describe("draft onPush overrides", () => {
+    let probot: any;
+    // trusted hooks of the default branch: one from the file the branch edits, one from an untouched file
+    const fromEdited = onPushHook({pipeline_ref: "main"});
+    const fromOther = onPushHook({hook_name: "other-ci", path_to_gha_yaml: OTHER_PATH,
+        pipeline_unique_prefix: "platform-other-app-other-ci"});
+
+    beforeEach(async () => {
+        nock.disableNetConnect();
+        setDefaults();
+        findTrustedHooksMock.mockResolvedValue([fromEdited, fromOther]);
+        createPRCheckMock.mockImplementation(async (_o, _t, _h, _s, _e, config) => config === "draft" ? draftCheck : pushCheck);
+        probot = new Probot({
+            appId: 123,
+            privateKey,
+            log: pino({level: "silent"}) as any,
+            Octokit: ProbotOctokit.defaults({retry: {enabled: false}, throttle: {enabled: false}}),
+        });
+        await probot.load(myProbotApp);
+    });
+
+    afterEach(() => {
+        vi.clearAllMocks();
+        nock.cleanAll();
+    });
+
+    function dispatchOf(config: "trusted" | "draft") {
+        const calls = runWorkflowForContextMock.mock.calls.filter(c => (c[1] as DispatchContext).hookConfig === config);
+        expect(calls).toHaveLength(1);
+        return {ctx: calls[0][1] as DispatchContext, hooks: [...(calls[0][2] as Set<GhaHook>)], checkId: calls[0][3]};
+    }
+
+    it("an edited hooks file fires its draft hook on push-status (draft) instead of the default branch's hook", async () => {
+        const mock = nockPush("example-app", [diffEntry(HOOKS_PATH, "modified")]);
+        nockContents(mock, HOOKS_PATH, draftYaml());
+        await probot.receive({name: "push", payload: pushOnPushPayload});
+        expect(mock.pendingMocks()).toStrictEqual([]);
+
+        expect(createPRCheckMock).toHaveBeenCalledTimes(2);
+        expect(createPRCheckMock).toHaveBeenCalledWith(expect.anything(), target, "onPush", AFTER, "push", "trusted",
+            expect.not.stringContaining("unmerged"));
+        expect(createPRCheckMock).toHaveBeenCalledWith(expect.anything(), target, "onPush", AFTER, "push", "draft",
+            expect.stringContaining("unmerged config on this branch"));
+        expect(runWorkflowForContextMock).toHaveBeenCalledTimes(2);
+        const trusted = dispatchOf("trusted");
+        expect(trusted.hooks).toStrictEqual([fromOther]);
+        const draft = dispatchOf("draft");
+        expect(draft.checkId).toBe(8);
+        expect(draft.ctx.branch).toBe("agent/x");
+        expect(draft.hooks).toHaveLength(1);
+        expect(draft.hooks[0]).toMatchObject({
+            branch: "agent/x",
+            hook: "onPush",
+            hook_name: "agent-ci",
+            path_to_gha_yaml: HOOKS_PATH,
+            pipeline_params: {COMMAND: "make draft"},
+        });
+        expect(updatePRCheckForTriggeredPipelinesMock).toHaveBeenCalledWith(expect.anything(), target, draftCheck);
+        expect(updatePRCheckWithAnnotationsMock).not.toHaveBeenCalled();
+    }, timeout);
+
+    it("a removed hooks file disables the default branch's hooks from that path and fires no draft", async () => {
+        nockPush("example-app", [diffEntry(HOOKS_PATH, "removed")]);
+        await probot.receive({name: "push", payload: pushOnPushPayload});
+        expect(createPRCheckMock).toHaveBeenCalledTimes(1);
+        expect(createPRCheckMock.mock.calls[0][5]).toBe("trusted");
+        expect(runWorkflowForContextMock).toHaveBeenCalledTimes(1);
+        expect(dispatchOf("trusted").hooks).toStrictEqual([fromOther]);
+    }, timeout);
+
+    it("a renamed hooks file overrides the old path and its new path's hooks become drafts", async () => {
+        const newPath = "apps/renamed-app/.gha.yaml";
+        const mock = nockPush("example-app", [diffEntry(newPath, "renamed", {previous_filename: HOOKS_PATH})]);
+        nockContents(mock, newPath, draftYaml());
+        await probot.receive({name: "push", payload: pushOnPushPayload});
+        expect(mock.pendingMocks()).toStrictEqual([]);
+        expect(dispatchOf("trusted").hooks).toStrictEqual([fromOther]);
+        const draft = dispatchOf("draft");
+        expect(draft.hooks.map(h => [h.branch, h.path_to_gha_yaml])).toStrictEqual([["agent/x", newPath]]);
+    }, timeout);
+
+    it("a draft whose branchMatchesAny doesn't match the pushed branch fires nothing", async () => {
+        findTrustedHooksMock.mockResolvedValue([fromEdited]);
+        const mock = nockPush("example-app", [diffEntry(HOOKS_PATH, "modified")]);
+        nockContents(mock, HOOKS_PATH, draftYaml({branches: ["main"]}));
+        await probot.receive({name: "push", payload: pushOnPushPayload});
+        expect(mock.pendingMocks()).toStrictEqual([]);
+        expect(createPRCheckMock).not.toHaveBeenCalled();
+        expect(runWorkflowForContextMock).not.toHaveBeenCalled();
+    }, timeout);
+
+    it("a draft schema error gives a failing draft check with annotations; trusted hooks from other files still run", async () => {
+        const mock = nockPush("example-app", [diffEntry(HOOKS_PATH, "modified")]);
+        nockContents(mock, HOOKS_PATH, draftYaml({extra: "      unknownKey: [abc]\n"}), 1);
+        await probot.receive({name: "push", payload: pushOnPushPayload});
+        expect(mock.pendingMocks()).toStrictEqual([]);
+        expect(createPRCheckMock).toHaveBeenCalledWith(expect.anything(), target, "onPush", AFTER, "push", "draft",
+            expect.any(String));
+        expect(updatePRCheckWithAnnotationsMock).toHaveBeenCalledTimes(1);
+        const [, annotTarget, annotCheck, annotations] = updatePRCheckWithAnnotationsMock.mock.calls[0];
+        expect(annotTarget).toStrictEqual(target);
+        expect(annotCheck).toStrictEqual(draftCheck);
+        expect(annotations.length).toBeGreaterThan(0);
+        expect(annotations.every(a => a.path === HOOKS_PATH && a.annotation_level === "failure")).toBe(true);
+        expect(runWorkflowForContextMock).toHaveBeenCalledTimes(1);
+        expect(dispatchOf("trusted").hooks).toStrictEqual([fromOther]);
+    }, timeout);
+
+    it("a draft YAML syntax error gives a failing draft check with annotations; trusted hooks from other files still run", async () => {
+        const mock = nockPush("example-app", [diffEntry(HOOKS_PATH, "modified")]);
+        nockContents(mock, HOOKS_PATH, "moduleName: [unclosed\nteamNamespace: platform\n", 1);
+        await probot.receive({name: "push", payload: pushOnPushPayload});
+        expect(mock.pendingMocks()).toStrictEqual([]);
+        expect(updatePRCheckWithAnnotationsMock).toHaveBeenCalledTimes(1);
+        expect(updatePRCheckWithAnnotationsMock.mock.calls[0][2]).toStrictEqual(draftCheck);
+        expect(updatePRCheckWithAnnotationsMock.mock.calls[0][3][0]).toMatchObject({path: HOOKS_PATH, annotation_level: "failure"});
+        expect(runWorkflowForContextMock).toHaveBeenCalledTimes(1);
+        expect(dispatchOf("trusted").hooks).toStrictEqual([fromOther]);
+    }, timeout);
+
+    it("an invalid draft file still reports its failure when no trusted hook remains", async () => {
+        findTrustedHooksMock.mockResolvedValue([fromEdited]);
+        const mock = nockPush("example-app", [diffEntry(HOOKS_PATH, "modified")]);
+        nockContents(mock, HOOKS_PATH, "moduleName: [unclosed\n", 1);
+        await probot.receive({name: "push", payload: pushOnPushPayload});
+        expect(createPRCheckMock).toHaveBeenCalledTimes(1);
+        expect(createPRCheckMock.mock.calls[0][5]).toBe("draft");
+        expect(updatePRCheckWithAnnotationsMock).toHaveBeenCalledTimes(1);
+        expect(runWorkflowForContextMock).not.toHaveBeenCalled();
+    }, timeout);
+
+    it("a push to the default branch that edits a hooks file uses no drafts", async () => {
+        const hook = onPushHook({push_trigger_conditions: {branchMatchesAny: ["main"], pusherIsAny: ["agent-bot"]}});
+        findTrustedHooksMock.mockResolvedValueOnce([hook]).mockResolvedValue([]);
+        const mock = nockPush("example-app", [diffEntry(HOOKS_PATH, "modified")]);
+        const payload = clone(pushOnPushPayload);
+        payload.ref = "refs/heads/main";
+        payload.commits[0].modified = [HOOKS_PATH];
+        await probot.receive({name: "push", payload});
+        // the branch compare is never made for the default branch
+        expect(mock.pendingMocks()).toStrictEqual([`GET ${API}:443/repos/${REPO}/compare/main...${AFTER}`]);
+        expect(createPRCheckMock).toHaveBeenCalledTimes(1);
+        expect(createPRCheckMock.mock.calls[0][5]).toBe("trusted");
+        expect(runWorkflowForContextMock).toHaveBeenCalledTimes(1);
+        expect(dispatchOf("trusted").hooks).toStrictEqual([hook]);
+        expect(updatePRCheckWithAnnotationsMock).not.toHaveBeenCalled();
     }, timeout);
 });

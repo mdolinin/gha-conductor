@@ -11,7 +11,7 @@ import {HookType} from "./__generated__/_enums.js";
 import {components} from "@octokit/openapi-types";
 import {Ajv} from "ajv";
 import {isNode, LineCounter, Node, parseDocument, YAMLSeq} from "yaml";
-import {not} from "@databases/pg-typed";
+import {anyOf, not} from "@databases/pg-typed";
 import type {components as webhooks} from "@octokit/openapi-webhooks-types";
 import type {Queryable} from "@databases/pg";
 import schema from './schemas/gha_yaml_schema.json' with { type: "json" };
@@ -76,6 +76,16 @@ export interface GhaHook {
     direct_push_pushers?: string[],
     direct_push_message_matchers?: string[],
     push_trigger_conditions?: OnPushTriggerConditions
+}
+
+export interface GhaYamlAnnotation {
+    annotation_level: "failure" | "notice" | "warning",
+    message: string,
+    path: string,
+    start_line: number,
+    end_line: number
+    start_column: number,
+    end_column: number
 }
 
 const ajv = new Ajv({allErrors: true});
@@ -182,16 +192,14 @@ export class GhaLoader {
         }
     }
 
-    async validateGhaYamlFiles(octokit: InstanceType<typeof ProbotOctokit>, hooksFileName: string, data: components["schemas"]["diff-entry"][]) {
-        const annotationsForCheck: {
-            annotation_level: "failure" | "notice" | "warning",
-            message: string,
-            path: string,
-            start_line: number,
-            end_line: number
-            start_column: number,
-            end_column: number
-        }[] = [];
+    /**
+     * Annotations for the changed hooks files in `data`: YAML syntax errors, schema errors and pipeline prefixes
+     * already used by another hooks file. Rows from `ignoredPaths` don't count for the prefix check (files this
+     * change replaces, e.g. the old path of a renamed file).
+     */
+    async validateGhaYamlFiles(octokit: InstanceType<typeof ProbotOctokit>, hooksFileName: string, data: components["schemas"]["diff-entry"][],
+                               ignoredPaths: string[] = []) {
+        const annotationsForCheck: GhaYamlAnnotation[] = [];
         for (const file of data) {
             if (!file.filename.endsWith(hooksFileName)) {
                 continue;
@@ -253,7 +261,9 @@ export class GhaLoader {
                                     const pipelineUniquePrefix = `${teamNamespace}-${moduleName}-${name}`;
                                     const samePrefixHooks = await gha_hooks(db).find({
                                         pipeline_unique_prefix: pipelineUniquePrefix,
-                                        path_to_gha_yaml: not(file.filename)
+                                        path_to_gha_yaml: ignoredPaths.length === 0
+                                            ? not(file.filename)
+                                            : not(anyOf([file.filename, ...ignoredPaths]))
                                     }).all();
                                     if (samePrefixHooks.length > 0 || names.has(name)) {
                                         const {line, col} = this.getPosition(nameNode, lineCounter);
