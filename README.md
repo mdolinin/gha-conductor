@@ -392,6 +392,13 @@ gha-conductor replays those hooks against the last 20 `push` and `force-push` en
 `onpush-replay` check (conclusion `neutral`, never blocking). For each hook it says on how many of the recent pushes it would have fired, with the shas and reasons,
 or the most common reason it did not. Pushes that were pull request merges are excluded, and nothing is dispatched.
 Use it to see whether the new conditions are too wide or too narrow before merging.
+What it learns about each past push is cached in memory, so a PR updated many times re-reads only the activity list (see [Caches](#caches-and-how-to-invalidate-them)).
+
+### API cost of onPush hooks
+
+- Every push to a non-default branch makes one compare call (`<default branch>...<pushed sha>`) to find the branch's changed hooks files for drafts.
+- Hooks whose `branchMatchesAny`, or whose pusher lists, can't match the push are dropped before anything else is looked up, so they cost no GitHub calls.
+  Only hooks that could still fire make the push's own compare and the pull request lookup.
 
 ### Loop safety for onPush
 
@@ -483,6 +490,20 @@ workflow_file_extension: .yaml
   - `APP_CONFIG_FILE` - name of the configuration file (default: `gha-conductor-config.yaml`)
   - `DEFAULT_GHA_HOOKS_FILE_NAME` - name of the file that contains hooks configurations file (default: `.gha.yaml`)
   - `DEFAULT_WORKFLOW_FILE_EXTENSION` - extension of the GitHub Actions workflow files inside `.github/workflows` folder (default: `.yaml`)
+  - `ONPUSH_REPLAY_CACHE_SIZE` - how many past pushes the `onpush-replay` check keeps in memory (default: `1000`; `0` disables the cache)
+
+### Caches and how to invalidate them
+
+Hook definitions are cached in Postgres (`gha_hooks`). Everything else below is in-memory: each app process (replica) has its own copy,
+and it is empty after a restart. **Restarting the app (a rolling restart of every replica) invalidates all in-memory caches.**
+
+| Cache | Where | Refreshed automatically | Invalidate manually |
+|---|---|---|---|
+| Hooks of each branch (`.gha.yaml` rows) | Postgres `gha_hooks` | pushes that change a hooks file; PR events reconcile a branch whose cached sha is behind its HEAD | add the `gha-conductor:load` label to a PR, or delete the repo's rows from `gha_hooks` (reloaded on the next event) |
+| Repo app config (`.github/gha-conductor-config.yaml`) | memory, per repo | a push changing the config file on `main` or `master` | restart the app |
+| The app's own bot login (loop guard) | memory | never (it doesn't change) | restart the app |
+| "Default branch has no hooks" marker | memory, per repo, keyed by the branch head sha | the next push to the default branch (a new head) reloads it | restart the app |
+| `onpush-replay` push facts (files, messages, PR-merge verdict of a past push) | memory, LRU of `ONPUSH_REPLAY_CACHE_SIZE` pushes, keyed by repo, branch and `before...after` | never needed: a push's shas fix its contents. "Not a PR merge" is only cached for pushes older than 10 minutes, and failed lookups are never cached | restart the app; set `ONPUSH_REPLAY_CACHE_SIZE=0` to turn it off |
 
 ## Setup
 

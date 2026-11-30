@@ -1,6 +1,6 @@
 import {vi, describe, beforeEach, expect, it} from "vitest";
 import {Logger} from "probot";
-import {PushReplay} from "../src/push_replay.js";
+import {DEFAULT_REPLAY_CACHE_SIZE, PR_LOOKUP_SETTLE_MS, PushReplay, replayCacheSize} from "../src/push_replay.js";
 import {GhaHook} from "../src/gha_loader.js";
 
 const log = {info: vi.fn(), warn: vi.fn(), debug: vi.fn(), error: vi.fn()} as unknown as Logger;
@@ -17,9 +17,11 @@ function sha(n: number): string {
     return String(n).padStart(7, "0") + "a".repeat(33);
 }
 
-function entry(n: number, type = "push", login = "dev") {
-    return {activity_type: type, before: sha(n + 1000), after: sha(n), actor: {login}};
+function entry(n: number, type = "push", login = "dev", timestamp?: string) {
+    return {activity_type: type, before: sha(n + 1000), after: sha(n), actor: {login}, timestamp};
 }
+
+const OLD = new Date(Date.now() - 2 * PR_LOOKUP_SETTLE_MS).toISOString();
 
 describe("PushReplay", () => {
     let request: any;
@@ -147,5 +149,84 @@ describe("PushReplay", () => {
         const out = await new PushReplay(log).replay(octokit, "o", "r", "main", [hook("deploy", {pusherIsAny: ["dev"]})]);
         expect(out).toContain("no pushes could be evaluated");
         expect(out).not.toContain("0 of 0");
+    });
+
+    describe("push cache", () => {
+        const deploy = [hook("deploy", {pusherIsAny: ["dev"]})];
+
+        it("a second replay of the same settled pushes makes no PR or compare calls", async () => {
+            request.mockResolvedValue({data: [entry(1, "push", "dev", OLD), entry(2, "push", "dev", OLD)]});
+            const replay = new PushReplay(log);
+            const first = await replay.replay(octokit, "o", "r", "main", deploy);
+            expect(compare).toHaveBeenCalledTimes(2);
+            expect(listPrs).toHaveBeenCalledTimes(2);
+            const second = await replay.replay(octokit, "o", "r", "main", deploy);
+            expect(second).toBe(first);
+            expect(compare).toHaveBeenCalledTimes(2);
+            expect(listPrs).toHaveBeenCalledTimes(2);
+            expect(request).toHaveBeenCalledTimes(2);
+        });
+
+        it("caches a PR merge verdict, even for a recent push", async () => {
+            request.mockResolvedValue({data: [entry(1, "push", "dev", new Date().toISOString())]});
+            listPrs.mockResolvedValue({data: [{merged_at: "2026-01-01", merge_commit_sha: sha(1), base: {ref: "main"}}]});
+            const replay = new PushReplay(log);
+            await replay.replay(octokit, "o", "r", "main", deploy);
+            await replay.replay(octokit, "o", "r", "main", deploy);
+            expect(listPrs).toHaveBeenCalledTimes(1);
+            expect(compare).not.toHaveBeenCalled();
+        });
+
+        it("looks a recent or undated non-merge push up again, since its PR link may still be catching up", async () => {
+            request.mockResolvedValue({data: [entry(1, "push", "dev", new Date().toISOString()), entry(2)]});
+            const replay = new PushReplay(log);
+            await replay.replay(octokit, "o", "r", "main", deploy);
+            await replay.replay(octokit, "o", "r", "main", deploy);
+            expect(listPrs).toHaveBeenCalledTimes(4);
+            expect(compare).toHaveBeenCalledTimes(4);
+        });
+
+        it("does not cache a failed PR lookup or a failed compare", async () => {
+            request.mockResolvedValue({data: [entry(1, "push", "dev", OLD), entry(2, "push", "dev", OLD)]});
+            listPrs.mockRejectedValueOnce(new Error("502")).mockResolvedValue({data: []});
+            compare.mockRejectedValueOnce(new Error("boom")).mockResolvedValue({data: {files: [], commits: []}});
+            const replay = new PushReplay(log);
+            const first = await replay.replay(octokit, "o", "r", "main", deploy);
+            expect(first).toContain("skipped: 1 (compare failed)");
+            const second = await replay.replay(octokit, "o", "r", "main", deploy);
+            expect(second).toContain("2 of 2");
+            expect(listPrs).toHaveBeenCalledTimes(4);
+        });
+
+        it("keys by repo and branch", async () => {
+            request.mockResolvedValue({data: [entry(1, "push", "dev", OLD)]});
+            const replay = new PushReplay(log);
+            await replay.replay(octokit, "o", "r", "main", deploy);
+            await replay.replay(octokit, "o", "other", "main", deploy);
+            await replay.replay(octokit, "o", "r", "release", [hook("deploy", {branchMatchesAny: ["release"], pusherIsAny: ["dev"]})]);
+            expect(compare).toHaveBeenCalledTimes(3);
+        });
+
+        it("evicts the least recently used push beyond its size, and size 0 disables it", async () => {
+            const replay = new PushReplay(log, 1);
+            request.mockResolvedValue({data: [entry(1, "push", "dev", OLD), entry(2, "push", "dev", OLD)]});
+            await replay.replay(octokit, "o", "r", "main", deploy);
+            await replay.replay(octokit, "o", "r", "main", deploy);
+            // both pushes miss every time: each one evicts the other
+            expect(compare).toHaveBeenCalledTimes(4);
+            const disabled = new PushReplay(log, 0);
+            request.mockResolvedValue({data: [entry(3, "push", "dev", OLD)]});
+            await disabled.replay(octokit, "o", "r", "main", deploy);
+            await disabled.replay(octokit, "o", "r", "main", deploy);
+            expect(compare).toHaveBeenCalledTimes(6);
+        });
+
+        it("reads its size from ONPUSH_REPLAY_CACHE_SIZE", () => {
+            expect(replayCacheSize({})).toBe(DEFAULT_REPLAY_CACHE_SIZE);
+            expect(replayCacheSize({ONPUSH_REPLAY_CACHE_SIZE: "0"})).toBe(0);
+            expect(replayCacheSize({ONPUSH_REPLAY_CACHE_SIZE: "50"})).toBe(50);
+            expect(replayCacheSize({ONPUSH_REPLAY_CACHE_SIZE: "-1"})).toBe(DEFAULT_REPLAY_CACHE_SIZE);
+            expect(replayCacheSize({ONPUSH_REPLAY_CACHE_SIZE: "lots"})).toBe(DEFAULT_REPLAY_CACHE_SIZE);
+        });
     });
 });

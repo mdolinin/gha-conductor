@@ -165,6 +165,13 @@ describe("isPullRequestMerge", () => {
         expect(await dp.isPullRequestMerge(o, "org", "example-app", "abc", "main")).toBe(true);
         expect(logMock.warn).toHaveBeenCalled();
     });
+
+    it("pullRequestMergeStatus tells an API error apart from a non-merge", async () => {
+        const failing = octo(vi.fn().mockRejectedValue(new Error("boom")));
+        expect(await dp.pullRequestMergeStatus(failing, "org", "example-app", "abc", "main")).toBeUndefined();
+        const none = octo(vi.fn().mockResolvedValue({data: []}));
+        expect(await dp.pullRequestMergeStatus(none, "org", "example-app", "abc", "main")).toBe(false);
+    });
 });
 
 describe("collectChanges", () => {
