@@ -836,7 +836,7 @@ export class GhaChecks {
         if (prWorkflowRuns.hook !== "onBranchMerge") {
             return;
         }
-        const checkName = this.hookToCheckName(prWorkflowRuns.hook);
+        const checkName = this.runCheckName(prWorkflowRuns);
         const checkRunUrl = `https://github.com/${owner}/${repo}/runs/${prWorkflowRuns.pr_check_id}`
         const prComment = `# ${checkName} completed with ${conclusion}\n` +
             `**[Check run](${checkRunUrl})**\n` +

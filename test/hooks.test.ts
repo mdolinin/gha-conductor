@@ -1005,6 +1005,30 @@ describe('gha hooks', () => {
                 }
             });
 
+            it('a draft ctx never makes a non-onPush hook draft', async () => {
+                const dispatch = vi.fn().mockResolvedValue({status: 204});
+                const claimSpy = vi.spyOn(hooks, "claimRun");
+                const draftCtx = {...pushCtx, branch: "agent/x", hookConfig: "draft" as const};
+                try {
+                    // @ts-ignore
+                    await hooks.runWorkflowForContext(makeOctokit(dispatch), draftCtx, new Set<GhaHook>([{...mergeHook, pipeline_ref: "release-tools"}]), 1);
+                    // @ts-ignore
+                    await hooks.runWorkflowForContext(makeOctokit(dispatch), draftCtx, new Set<GhaHook>([mergeHook]), 1);
+                    expect(dispatch.mock.calls.map(c => c[0].ref)).toEqual(["release-tools", "main"]);
+                    for (const [call] of dispatch.mock.calls) {
+                        const vars = JSON.parse(call.inputs.SERIALIZED_VARIABLES);
+                        expect(vars.CONCURRENCY_KEY).toBe("namespace1-module1-hook1-agent/x");
+                        expect(vars).not.toHaveProperty("HOOK_CONFIG");
+                    }
+                    expect(claimSpy).toHaveBeenCalledTimes(2);
+                    for (const [record] of claimSpy.mock.calls) {
+                        expect(record).toEqual(expect.objectContaining({hook: "onBranchMerge", hook_config: "trusted"}));
+                    }
+                } finally {
+                    claimSpy.mockRestore();
+                }
+            });
+
             it('non-push hooks get no HOOK_CONFIG', async () => {
                 const dispatch = vi.fn().mockResolvedValue({status: 204});
                 // @ts-ignore
