@@ -99,4 +99,53 @@ describe("PushReplay", () => {
         const out = await new PushReplay(log).replay(octokit, "o", "r", "main", [hook("deploy", {pusherIsAny: ["dev"]})]);
         expect(out).toContain("replay unavailable: Not Found");
     });
+
+    const linkTo = (after: string) => ({link: `<https://api.github.com/repos/o/r/activity?after=${after}>; rel="next"`});
+    const pageOf = (start: number, type: string) => ({data: Array.from({length: 5}, (_, i) => entry(start + i, type)), headers: linkTo(`c${start}`)});
+
+    it("follows the next cursor and sends it as after", async () => {
+        request.mockResolvedValueOnce({data: [entry(1)], headers: linkTo("abc")}).mockResolvedValueOnce({data: [entry(2)]});
+        const out = await new PushReplay(log).replay(octokit, "o", "r", "main", [hook("deploy", {pusherIsAny: ["dev"]})]);
+        expect(out).toContain("2 of 2");
+        expect(request).toHaveBeenCalledTimes(2);
+        expect(request.mock.calls[1][1]).toMatchObject({after: "abc"});
+    });
+
+    it("ignores a malformed link header", async () => {
+        request.mockResolvedValue({data: [entry(1)], headers: {link: '<not a url>; rel="next"'}});
+        const out = await new PushReplay(log).replay(octokit, "o", "r", "main", [hook("deploy", {pusherIsAny: ["dev"]})]);
+        expect(out).toContain("1 of 1");
+        expect(request).toHaveBeenCalledTimes(1);
+    });
+
+    it("stops at 3 pages and on a repeated cursor", async () => {
+        request.mockImplementation(async () => pageOf(1, "pr_merge"));
+        await new PushReplay(log).replay(octokit, "o", "r", "main", [hook("deploy", {pusherIsAny: ["dev"]})]);
+        expect(request).toHaveBeenCalledTimes(2);
+        request.mockReset();
+        let n = 0;
+        request.mockImplementation(async () => pageOf(100 * ++n, "pr_merge"));
+        await new PushReplay(log).replay(octokit, "o", "r", "main", [hook("deploy", {pusherIsAny: ["dev"]})]);
+        expect(request).toHaveBeenCalledTimes(3);
+    });
+
+    it("keeps pushes collected when a later page fails", async () => {
+        request.mockResolvedValueOnce({data: [entry(1)], headers: linkTo("abc")}).mockRejectedValueOnce(new Error("500"));
+        const out = await new PushReplay(log).replay(octokit, "o", "r", "main", [hook("deploy", {pusherIsAny: ["dev"]})]);
+        expect(out).toContain("1 of 1");
+    });
+
+    it("reports unavailable on a non-array activity body", async () => {
+        request.mockResolvedValue({data: {message: "x"}});
+        const out = await new PushReplay(log).replay(octokit, "o", "r", "main", [hook("deploy", {pusherIsAny: ["dev"]})]);
+        expect(out).toContain("replay unavailable");
+    });
+
+    it("says no pushes could be evaluated when every compare fails", async () => {
+        request.mockResolvedValue({data: [entry(1)]});
+        compare.mockRejectedValue(new Error("boom"));
+        const out = await new PushReplay(log).replay(octokit, "o", "r", "main", [hook("deploy", {pusherIsAny: ["dev"]})]);
+        expect(out).toContain("no pushes could be evaluated");
+        expect(out).not.toContain("0 of 0");
+    });
 });

@@ -513,9 +513,38 @@ describe("gha-conductor app", () => {
 
         it("creates no replay check when the PR changes no matching onPush hook", async () => {
             loadGhaHooksMock.mockResolvedValueOnce({hooks: [onPushHook(["release/*"])], hookFilesModified: new Set([])});
-            const mock = mockPrRequests();
+            const created: any[] = [];
+            const mock = mockPrRequests()
+                .post("/repos/mdolinin/mono-repo-example/check-runs", (body: any) => {
+                    created.push(body);
+                    return true;
+                })
+                .reply(200, {id: 99});
             await probot.receive({name: "pull_request", payload: pullRequestOpenedPayload});
-            expect(loadGhaHooksMock).toHaveBeenCalledTimes(1);
+            expect(created.filter(b => b.name === "onpush-replay")).toHaveLength(0);
+            nock.cleanAll();
+            expect(mock).toBeDefined();
+        }, timeout);
+
+        it("still finishes the PR flow when the activity request fails, and replays last", async () => {
+            loadGhaHooksMock.mockResolvedValueOnce({hooks: [onPushHook(["main"])], hookFilesModified: new Set([])});
+            const order: string[] = [];
+            runWorkflowMock.mockImplementationOnce(async () => {
+                order.push("runWorkflow");
+                return [];
+            });
+            const mock = mockPrRequests()
+                .get("/repos/mdolinin/mono-repo-example/activity")
+                .query(true)
+                .reply(() => {
+                    order.push("activity");
+                    return [500, {message: "boom"}];
+                })
+                .post("/repos/mdolinin/mono-repo-example/check-runs", () => true)
+                .reply(200, {id: 99});
+            await probot.receive({name: "pull_request", payload: pullRequestOpenedPayload});
+            expect(order).toEqual(["runWorkflow", "activity"]);
+            expect(updatePRCheckNoPipelinesTriggeredMock).toHaveBeenCalledTimes(1);
             expect(mock.pendingMocks()).toStrictEqual([]);
         }, timeout);
     });

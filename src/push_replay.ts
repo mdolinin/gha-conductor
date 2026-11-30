@@ -56,8 +56,8 @@ export class PushReplay {
                 skipped++;
             }
         }
-        if (pushes.length === 0 && skipped === 0) {
-            return `no recent pushes to ${baseBranch}`;
+        if (pushes.length === 0) {
+            return skipped === 0 ? `no recent pushes to ${baseBranch}` : `no pushes could be evaluated (skipped: ${skipped} (compare failed))`;
         }
         const lines = hooks.map(hook => this.summarize(hook, pushes));
         if (skipped > 0) {
@@ -90,19 +90,37 @@ export class PushReplay {
     private async fetchPushes(octokit: Octokit, owner: string, repo: string, branch: string): Promise<ActivityEntry[]> {
         const pushes: ActivityEntry[] = [];
         let cursor: Record<string, string> = {};
+        const seen = new Set<string>();
         for (let page = 0; page < ACTIVITY_MAX_PAGES && pushes.length < REPLAY_PUSHES; page++) {
-            const resp = await octokit.request("GET /repos/{owner}/{repo}/activity", {
-                owner, repo, ref: branch, per_page: ACTIVITY_PAGE_SIZE, ...cursor,
-            });
-            for (const entry of resp.data as ActivityEntry[]) {
+            let resp;
+            try {
+                resp = await octokit.request("GET /repos/{owner}/{repo}/activity", {
+                    owner, repo, ref: branch, per_page: ACTIVITY_PAGE_SIZE, ...cursor,
+                });
+            } catch (error) {
+                if (page === 0) {
+                    throw error;
+                }
+                this.log.warn(`Replay activity page ${page + 1} failed for ${owner}/${repo}@${branch}, using ${pushes.length} pushes: ${error}`);
+                break;
+            }
+            const data: unknown = resp.data;
+            if (!Array.isArray(data)) {
+                if (page === 0) {
+                    throw new Error("unexpected activity response");
+                }
+                break;
+            }
+            for (const entry of data as ActivityEntry[]) {
                 if ((entry.activity_type === "push" || entry.activity_type === "force_push") && pushes.length < REPLAY_PUSHES) {
                     pushes.push(entry);
                 }
             }
             const next = nextCursor(resp.headers?.link);
-            if (!next) {
+            if (!next || seen.has(next.after)) {
                 break;
             }
+            seen.add(next.after);
             cursor = next;
         }
         return pushes;
@@ -133,12 +151,16 @@ interface ActivityEntry {
 }
 
 /** The activity API pages by cursor: pulls the `after` cursor out of the Link header's rel="next" URL. */
-function nextCursor(link: string | undefined): Record<string, string> | undefined {
+function nextCursor(link: string | undefined): {after: string} | undefined {
     const match = link?.split(",").find(part => part.includes('rel="next"'));
     const url = match?.match(/<([^>]+)>/)?.[1];
     if (!url) {
         return undefined;
     }
-    const after = new URL(url).searchParams.get("after");
-    return after ? {after} : undefined;
+    try {
+        const after = new URL(url).searchParams.get("after");
+        return after ? {after} : undefined;
+    } catch {
+        return undefined;
+    }
 }

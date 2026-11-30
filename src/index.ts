@@ -648,14 +648,15 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
                 return;
             }
             const hooksChangedInPR = await ghaLoader.loadGhaHooks(context.octokit, ghaHooksFileName, changedFilesResp);
-            if (context.payload.action === "opened" || context.payload.action === "synchronize") {
-                await replayChangedOnPushHooks(context.octokit, owner, repo, baseBranch, pr.head.sha, hooksChangedInPR.hooks);
-            }
             const triggeredHooks = await hooks.filterTriggeredHooks(repo_full_name, hookType, changedFiles, baseBranch, hooksChangedInPR);
             const workflowFileExtension = await getValueFromConfig(context, repo_full_name, "workflow_file_extension");
             const triggeredWorkflows = await hooks.runWorkflow(context.octokit, pr, context.payload.action, triggeredHooks, merge_commit_sha, prCheck.checkRunId, undefined, workflowFileExtension);
             await reportTriggeredWorkflows(context.octokit, pr, prCheck, hookType, merge_commit_sha, triggeredWorkflows,
                 "Already triggered by a direct push of this commit; see push-status.");
+            // Last, so the slower replay never delays dispatch or the pr-status update.
+            if (context.payload.action === "opened" || context.payload.action === "synchronize") {
+                await replayChangedOnPushHooks(context.octokit, owner, repo, baseBranch, pr.head.sha, hooksChangedInPR.hooks);
+            }
         } else {
             app.log.info("No files changed in PR. No hooks will be triggered");
         }
