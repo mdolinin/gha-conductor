@@ -4,9 +4,11 @@ import {GhaReply} from "./gha_reply.js";
 import {DispatchContext, HookConfig, Hooks, TriggeredWorkflow} from "./hooks.js";
 import {DirectPush, PushChanges} from "./direct_push.js";
 import {OnPush, PushCandidate} from "./on_push.js";
+import {PushReplay} from "./push_replay.js";
 import type {PushFacts} from "./push_conditions.js";
 import {GhaChecks, PRCheckAction, PRCheckName} from "./gha_checks.js";
 import type {components as webhooks} from "@octokit/openapi-webhooks-types";
+import {minimatch} from "minimatch";
 import {inspect} from "node:util";
 import {readFileSync} from "node:fs";
 import {resolve} from "node:path";
@@ -68,6 +70,7 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
     const reply = new GhaReply(app.log);
     const directPush = new DirectPush(app.log);
     const onPush = new OnPush(app.log);
+    const pushReplay = new PushReplay(app.log);
     const configs = new Map<string, any>();
 
     async function getValueFromConfig(context: ConfigContext, repo_full_name: string, key: string, reload: boolean = false): Promise<string> {
@@ -547,6 +550,22 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
         return {mergeable, merge_commit_sha};
     }
 
+    /** Informational onpush-replay check for onPush hooks changed in a PR that target its base branch. Never throws. */
+    async function replayChangedOnPushHooks(octokit: InstanceType<typeof ProbotOctokit>, owner: string, repo: string,
+                                            baseBranch: string, headSha: string, changedHooks: GhaHook[]): Promise<void> {
+        try {
+            const matching = changedHooks.filter(h => h.hook === "onPush"
+                && h.push_trigger_conditions?.branchMatchesAny.some(p => minimatch(baseBranch, p, {dot: true})));
+            if (matching.length === 0) {
+                return;
+            }
+            const summary = await pushReplay.replay(octokit, owner, repo, baseBranch, matching);
+            await pushReplay.createCheck(octokit, owner, repo, headSha, summary);
+        } catch (error) {
+            app.log.error(error, `onPush replay failed for ${owner}/${repo}@${headSha}`);
+        }
+    }
+
     app.on(["pull_request.opened", "pull_request.synchronize", "pull_request.closed", "pull_request.edited"], async (context) => {
         const pr = context.payload.pull_request;
         if (!hasBaseRepoOwner(pr)) {
@@ -629,6 +648,9 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
                 return;
             }
             const hooksChangedInPR = await ghaLoader.loadGhaHooks(context.octokit, ghaHooksFileName, changedFilesResp);
+            if (context.payload.action === "opened" || context.payload.action === "synchronize") {
+                await replayChangedOnPushHooks(context.octokit, owner, repo, baseBranch, pr.head.sha, hooksChangedInPR.hooks);
+            }
             const triggeredHooks = await hooks.filterTriggeredHooks(repo_full_name, hookType, changedFiles, baseBranch, hooksChangedInPR);
             const workflowFileExtension = await getValueFromConfig(context, repo_full_name, "workflow_file_extension");
             const triggeredWorkflows = await hooks.runWorkflow(context.octokit, pr, context.payload.action, triggeredHooks, merge_commit_sha, prCheck.checkRunId, undefined, workflowFileExtension);
