@@ -65,6 +65,23 @@ describe("evaluatePushConditions", () => {
         expect(v.reason).toContain("pusher release-bot");
     });
 
+    test("fired reason names a matched top-level pusher", () => {
+        const v = evaluatePushConditions({branchMatchesAny: ["main"], pusherIsAny: ["release-bot"]}, facts({pusher: "release-bot"}));
+        expect(v.fired).toBe(true);
+        expect(v.reason).toContain("pusher release-bot");
+    });
+
+    test("anyOf fired reason includes the entry and the top-level pusher", () => {
+        const v = evaluatePushConditions({
+            branchMatchesAny: ["main"], pusherIsAny: ["release-bot"],
+            anyOf: [{commitMessageContainsAny: ["nope"]}, {fileChangesMatchAny: ["src/**"]}],
+        }, facts({pusher: "release-bot", files: ["src/a.ts"]}));
+        expect(v.fired).toBe(true);
+        expect(v.reason).toContain("entry 2");
+        expect(v.reason).toContain("file changes");
+        expect(v.reason).toContain("pusher release-bot");
+    });
+
     test("reason explains a top-level miss", () => {
         const v = evaluatePushConditions(conds, facts({branch: "dev"}));
         expect(v.fired).toBe(false);

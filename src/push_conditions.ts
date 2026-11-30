@@ -62,7 +62,7 @@ export function evaluatePushConditions(conds: OnPushTriggerConditions, facts: Pu
         return {fired: false, reason: `top-level miss: ${top.missed.join(", ")}`};
     }
     if (!conds.anyOf) {
-        return {fired: true, reason: `branch ${facts.branch}`};
+        return {fired: true, reason: [`branch ${facts.branch}`, ...top.matched].join(", ")};
     }
     const misses: string[] = [];
     for (let i = 0; i < conds.anyOf.length; i++) {
@@ -72,7 +72,7 @@ export function evaluatePushConditions(conds: OnPushTriggerConditions, facts: Pu
             continue;
         }
         if (entry.missed.length === 0) {
-            return {fired: true, reason: `entry ${i + 1}: ${entry.matched.join(", ")}`};
+            return {fired: true, reason: `entry ${i + 1}: ${[...top.matched, ...entry.matched].join(", ")}`};
         }
         misses.push(`entry ${i + 1}: ${entry.missed.join(", ")}`);
     }

@@ -69,6 +69,7 @@ describe("OnPush", () => {
             const hooks = await onPush.findTrustedHooks("org/example-app", "main");
             expect(findMock).toHaveBeenCalledWith({repo_full_name: "org/example-app", branch: "main", hook: "onPush"});
             expect(hooks.map(h => h.hook_name)).toEqual(["deploy", "other"]);
+            expect(hooks[0].push_trigger_conditions).toEqual({branchMatchesAny: ["main"], pusherIsAny: ["release-bot"]});
         });
 
         it("skips rows without push_trigger_conditions with a warning", async () => {
@@ -88,7 +89,7 @@ describe("OnPush", () => {
             ];
             const ev = onPush.evaluate(candidates, facts);
             expect(ev.fired.map(f => f.candidate.hook.hook_name)).toEqual(["deploy"]);
-            expect(ev.fired[0].reason).toBe("branch main");
+            expect(ev.fired[0].reason).toContain("pusher release-bot");
             expect(ev.skipped.map(f => f.candidate.hook.hook_name)).toEqual(["nope"]);
             expect(ev.skipped[0].reason).toContain("pusherIsAny");
         });
@@ -107,6 +108,15 @@ describe("OnPush", () => {
                 {hook: hook({hook_name: "draft-one"}), config: "draft"},
             ], facts);
             expect(ev.fired.map(f => f.candidate.hook.hook_name)).toEqual(["first", "draft-one"]);
+            expect(ev.skipped).toEqual([]);
+        });
+
+        it("drops a duplicate that would have been skipped", () => {
+            const ev = onPush.evaluate([
+                {hook: hook({hook_name: "first"}), config: "trusted"},
+                {hook: hook({hook_name: "dup", push_trigger_conditions: {branchMatchesAny: ["dev"]}}), config: "trusted"},
+            ], facts);
+            expect(ev.fired.map(f => f.candidate.hook.hook_name)).toEqual(["first"]);
             expect(ev.skipped).toEqual([]);
         });
     });
