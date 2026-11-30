@@ -15,6 +15,7 @@ import {not} from "@databases/pg-typed";
 import type {components as webhooks} from "@octokit/openapi-webhooks-types";
 import type {Queryable} from "@databases/pg";
 import schema from './schemas/gha_yaml_schema.json' with { type: "json" };
+import type {OnPushTriggerConditions} from "./push_conditions.js";
 
 type Commit = webhooks["schemas"]["webhook-push"]["commits"][number];
 
@@ -73,7 +74,8 @@ export interface GhaHook {
     shared_params: any,
     slash_command: string | undefined,
     direct_push_pushers?: string[],
-    direct_push_message_matchers?: string[]
+    direct_push_message_matchers?: string[],
+    push_trigger_conditions?: OnPushTriggerConditions
 }
 
 const ajv = new Ajv({allErrors: true});
@@ -239,7 +241,7 @@ export class GhaLoader {
                             const moduleNameNode = ghaFileDoc.getIn(["moduleName"], true) as Node;
                             const moduleName = moduleNameNode.toString();
                             const names = new Set<string>();
-                            for (const hook of ["onPullRequest", "onBranchMerge", "onPullRequestClose", "onSlashCommand"]) {
+                            for (const hook of ["onPullRequest", "onBranchMerge", "onPullRequestClose", "onSlashCommand", "onPush"]) {
                                 const onNode = ghaFileDoc.getIn([hook], true) as YAMLSeq;
                                 if (onNode === undefined) {
                                     continue;
@@ -525,6 +527,36 @@ export class GhaLoader {
                         hooks.push(hook);
                     }
                 }
+            }
+        }
+        if (ghaFileYaml.onPush !== undefined) {
+            for (const onPush of ghaFileYaml.onPush) {
+                const conditions = onPush.triggerConditions as unknown as OnPushTriggerConditions;
+                const resolveLists = <T extends {fileChangesMatchAny?: string[]}>(lists: T): T => ({
+                    ...lists,
+                    ...(lists.fileChangesMatchAny ? {fileChangesMatchAny: lists.fileChangesMatchAny.map(toMatcher)} : {})
+                });
+                const pushTriggerConditions: OnPushTriggerConditions = {
+                    ...resolveLists(conditions),
+                    ...(conditions.anyOf ? {anyOf: conditions.anyOf.map(resolveLists)} : {})
+                };
+                hooks.push({
+                    repo_full_name: repoFullName,
+                    branch: branch,
+                    branch_head_sha: branchHeadSha,
+                    file_changes_matcher: "",
+                    destination_branch_matcher: null,
+                    hook: 'onPush' as HookType,
+                    hook_name: onPush.name,
+                    path_to_gha_yaml: ghaYamlFilePath,
+                    pipeline_unique_prefix: `${ghaFileYaml.teamNamespace}-${ghaFileYaml.moduleName}-${onPush.name}`,
+                    pipeline_name: onPush.pipelineRef.name,
+                    pipeline_ref: onPush.pipelineRef.ref,
+                    pipeline_params: onPush.pipelineRunValues.params,
+                    shared_params: ghaFileYaml.sharedParams,
+                    slash_command: undefined,
+                    push_trigger_conditions: pushTriggerConditions
+                });
             }
         }
         return hooks;

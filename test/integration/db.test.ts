@@ -1,9 +1,9 @@
 import {afterAll, beforeEach, describe, expect, it} from "vitest";
 import db, {gha_hooks, gha_workflow_runs} from "../../src/db/database.js";
 import {DirectPush} from "../../src/direct_push.js";
-import {Hooks} from "../../src/hooks.js";
+import {Hooks, mapToHook} from "../../src/hooks.js";
 import {withAdvisoryLock} from "../../src/db/locks.js";
-import {DIRECT_PUSH, hooksYaml, REPO, resetDb, seedHooks, silentLog} from "./helpers.js";
+import {DIRECT_PUSH, hooksYaml, ON_PUSH_YAML, REPO, resetDb, seedHooks, silentLog} from "./helpers.js";
 
 const SHA = "2222222222222222222222222222222222222222";
 
@@ -128,5 +128,28 @@ describe("workflow run records in Postgres", () => {
         });
         expect(await Promise.all(claims)).toEqual([null, null, null, null]);
         expect(await gha_workflow_runs(db).count({repo_full_name: REPO})).toBe(1);
+    });
+});
+
+describe("onPush hooks in Postgres", () => {
+    beforeEach(resetDb);
+
+    it("stores push_trigger_conditions as JSONB and round-trips through mapToHook", async () => {
+        await seedHooks(ON_PUSH_YAML);
+        await seedHooks(hooksYaml(""), {path: "apps/other/.gha.yaml"});
+        const rows = await gha_hooks(db).find({repo_full_name: REPO, hook: "onPush"}).all();
+        expect(rows).toHaveLength(1);
+        const [row] = rows;
+        expect(row.file_changes_matcher).toBe("");
+        expect(row.destination_branch_matcher).toBeNull();
+        expect(row.direct_push_pushers).toBeNull();
+        const hook = mapToHook(row);
+        expect(hook.push_trigger_conditions).toEqual({
+            branchMatchesAny: ["main"],
+            fileChangesMatchAny: ["apps/example-app/src/**"],
+            anyOf: [{pusherIsAny: ["release-bot"]}, {commitMessageContainsAny: ["bump image"]}],
+        });
+        const other = await gha_hooks(db).find({repo_full_name: REPO, hook: "onBranchMerge"}).all();
+        expect(mapToHook(other[0]).push_trigger_conditions).toBeUndefined();
     });
 });

@@ -1015,6 +1015,56 @@ onSlashCommand:
     });
 });
 
+describe('onPush hooks', () => {
+    it('getGhaHooks emits one onPush row per hook with resolved file matchers', async () => {
+        const ghaLoader = new GhaLoader(logMock as unknown as Logger);
+        const yaml = `
+moduleName: example-app
+teamNamespace: platform
+onPush:
+  - name: on-push
+    pipelineRef: {name: common-job, ref: main}
+    pipelineRunValues: {params: {A: b}}
+    triggerConditions:
+      branchMatchesAny: ["main"]
+      fileChangesMatchAny: ["./src/**", "docs/**"]
+      pusherIsAny: ["release-bot"]
+      anyOf:
+        - fileChangesMatchAny: ["./lib/**"]
+          commitMessageContainsAny: ["bump"]
+        - pusherIsAny: ["agent-bot"]
+`;
+        const octokit = {
+            request: vi.fn().mockResolvedValue({data: {content: Buffer.from(yaml).toString('base64')}, status: 200})
+        };
+        const diffEntries = [{filename: "apps/example-app/.gha.yaml", contents_url: "url", status: "added"}];
+        // @ts-ignore
+        const {hooks} = await ghaLoader.loadGhaHooks(octokit, ".gha.yaml", diffEntries);
+        expect(hooks).toHaveLength(1);
+        expect(hooks[0]).toMatchObject({
+            hook: "onPush",
+            hook_name: "on-push",
+            file_changes_matcher: "",
+            destination_branch_matcher: null,
+            pipeline_unique_prefix: "platform-example-app-on-push",
+            pipeline_name: "common-job",
+            pipeline_ref: "main",
+            pipeline_params: {A: "b"},
+            slash_command: undefined,
+            push_trigger_conditions: {
+                branchMatchesAny: ["main"],
+                fileChangesMatchAny: ["apps/example-app/src/**", "docs/**"],
+                pusherIsAny: ["release-bot"],
+                anyOf: [
+                    {fileChangesMatchAny: ["apps/example-app/lib/**"], commitMessageContainsAny: ["bump"]},
+                    {pusherIsAny: ["agent-bot"]},
+                ],
+            },
+        });
+        expect(hooks[0].direct_push_pushers).toBeUndefined();
+    });
+});
+
 describe('directPush schema', () => {
     const loader = new GhaLoader({info: vi.fn(), error: vi.fn(), warn: vi.fn(), debug: vi.fn()} as unknown as Logger);
 

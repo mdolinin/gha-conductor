@@ -87,6 +87,7 @@ export function mapToHook(hook: GhaHooks): GhaHook {
         file_changes_matcher: hook.file_changes_matcher,
         slash_command: hook.slash_command ? hook.slash_command : undefined,
         hook: hook.hook,
+        push_trigger_conditions: hook.push_trigger_conditions ?? undefined,
         ...optionalList("direct_push_pushers", hook.direct_push_pushers),
         ...optionalList("direct_push_message_matchers", hook.direct_push_message_matchers),
     };
