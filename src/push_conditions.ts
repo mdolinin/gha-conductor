@@ -67,6 +67,10 @@ export function evaluatePushConditions(conds: OnPushTriggerConditions, facts: Pu
     const misses: string[] = [];
     for (let i = 0; i < conds.anyOf.length; i++) {
         const entry = evalLists(conds.anyOf[i], facts);
+        if (entry.matched.length === 0 && entry.missed.length === 0) {
+            misses.push(`entry ${i + 1}: no conditions`);
+            continue;
+        }
         if (entry.missed.length === 0) {
             return {fired: true, reason: `entry ${i + 1}: ${entry.matched.join(", ")}`};
         }

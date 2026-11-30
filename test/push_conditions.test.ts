@@ -95,4 +95,10 @@ describe("evaluatePushConditions", () => {
         expect(v.reason).toContain("entry 1");
         expect(v.reason).toContain("entry 2");
     });
+
+    test("empty anyOf entry never fires", () => {
+        const v = evaluatePushConditions({branchMatchesAny: ["main"], anyOf: [{}]}, facts());
+        expect(v.fired).toBe(false);
+        expect(v.reason).toContain("entry 1: no conditions");
+    });
 });
