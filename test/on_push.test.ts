@@ -293,6 +293,36 @@ ${branches.map(b => `        - "${b}"`).join("\n")}
             expect(octokit.rest.repos.compareCommitsWithBasehead).not.toHaveBeenCalled();
         });
 
+        it("warns when the compare may be truncated at 300 files", async () => {
+            const many = Array.from({length: 300}, (_, i) => entry(`apps/example-app/src/f${i}.ts`, "modified"));
+            const octokit = fakeOctokit([...many.slice(0, 299), entry(PATH, "modified")], {[urlOf(PATH)]: draftYaml()});
+            const result = await build(octokit);
+            expect(result.drafts).toHaveLength(1);
+            const [message] = logMock.warn.mock.calls[0];
+            expect(message).toContain("300");
+            expect(message).toContain("agent/x");
+            expect(message).toContain("trusted version");
+        });
+
+        it("does not warn about truncation for a short compare", async () => {
+            const octokit = fakeOctokit([entry(PATH, "modified")], {[urlOf(PATH)]: draftYaml()});
+            await build(octokit);
+            expect(logMock.warn).not.toHaveBeenCalled();
+        });
+
+        it("two changed hooks files declaring the same pipeline prefix are annotated and yield no drafts", async () => {
+            const other = "apps/copy-app/.gha.yaml";
+            const octokit = fakeOctokit([entry(PATH, "modified"), entry(other, "added")],
+                {[urlOf(PATH)]: draftYaml(), [urlOf(other)]: draftYaml(["agent/*"], "make copy")});
+            const result = await build(octokit);
+            expect(result.drafts).toEqual([]);
+            expect(new Set(result.annotations.map(a => a.path))).toEqual(new Set([other, PATH]));
+            expect(result.annotations.every(a => a.annotation_level === "failure" && a.message.includes("is not unique"))).toBe(true);
+            expect(result.annotations).toContainEqual(expect.objectContaining({path: PATH,
+                message: `Pipeline unique prefix platform-example-app-agent-ci is not unique (same name used in ${other} on this branch)`}));
+            expect([...result.overriddenPaths].sort()).toEqual([other, PATH].sort());
+        });
+
         it("a failed compare logs a warning and yields nothing", async () => {
             const octokit = fakeOctokit([], {});
             octokit.rest.repos.compareCommitsWithBasehead.mockRejectedValue(new Error("boom"));

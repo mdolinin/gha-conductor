@@ -20,6 +20,9 @@ const ansiPattern = [
 ].join('|');
 const ansiRegex = new RegExp(ansiPattern, 'g');
 
+/** GitHub accepts at most this many annotations in one check run update */
+const MAX_ANNOTATIONS_PER_UPDATE = 50;
+
 export enum PRCheckName {
     PRStatus = "pr-status",
     PRMerge = "pr-merge",
@@ -296,6 +299,10 @@ export class GhaChecks {
         end_line: number
     }[]) {
         this.log.info(`Update  ${prCheck.checkName} check for ${pull_request.base.repo.owner.login}/${pull_request.base.repo.name}#${this.targetLabel(pull_request.number, pull_request.head.sha, "")}`);
+        // GitHub accepts at most 50 annotations per check update
+        const shown = annotationsForCheck.slice(0, MAX_ANNOTATIONS_PER_UPDATE);
+        const hidden = annotationsForCheck.length - shown.length;
+        const summary = "Issues found in .gha.yml files" + (hidden > 0 ? `\n\n${hidden} more annotations not shown.` : "");
         const params: RestEndpointMethodTypes["checks"]["update"]["parameters"] = {
             owner: pull_request.base.repo.owner.login,
             repo: pull_request.base.repo.name,
@@ -305,9 +312,9 @@ export class GhaChecks {
             completed_at: new Date().toISOString(),
             output: {
                 title: "Issues found in .gha.yml files",
-                summary: "Issues found in .gha.yml files",
+                summary,
                 ...this.detailsText(prCheck),
-                annotations: annotationsForCheck,
+                annotations: shown,
             }
         };
         try {

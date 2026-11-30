@@ -274,6 +274,27 @@ describe('gha_checks', () => {
         expect(checkRunUrl).toBe(prCheck.checkRunUrl);
     });
 
+    it('sends at most 50 annotations and says how many more there were', async () => {
+        const prCheck = {checkRunId: 1, checkName: PRCheckName.PRStatus, checkRunUrl: 'u', hookType: 'onPullRequest'};
+        const annotationsForCheck = Array.from({length: 53}, (_, i) => ({
+            annotation_level: "failure" as const,
+            message: `error ${i}`,
+            path: ".gha.yaml",
+            start_line: i + 1,
+            end_line: i + 1,
+            start_column: 1,
+            end_column: 1
+        }));
+        const updateCheckMock = vi.fn().mockResolvedValue({data: {id: 1}});
+        const octokit = {rest: {checks: {update: updateCheckMock}}};
+        // @ts-ignore
+        await checks.updatePRCheckWithAnnotations(octokit, pullRequestOpenedPayload.pull_request, prCheck, annotationsForCheck);
+        const output = updateCheckMock.mock.calls[0][0].output;
+        expect(output.annotations).toEqual(annotationsForCheck.slice(0, 50));
+        expect(output.summary).toBe("Issues found in .gha.yml files\n\n3 more annotations not shown.");
+        expect(output.title).toBe("Issues found in .gha.yml files");
+    });
+
     it('create pr-status check when all pipelines failed to start', async () => {
         const prCheck = {
             checkRunId: 2,

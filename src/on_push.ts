@@ -21,6 +21,9 @@ export interface DraftCandidates {
 
 type DiffEntry = components["schemas"]["diff-entry"];
 
+/** the compare API returns at most this many changed files */
+const COMPARE_FILES_LIMIT = 300;
+
 export interface PushEvaluation {
     fired: { candidate: PushCandidate, reason: string }[];
     skipped: { candidate: PushCandidate, reason: string }[];
@@ -73,6 +76,10 @@ export class OnPush {
         try {
             const {data} = await octokit.rest.repos.compareCommitsWithBasehead({owner, repo, basehead: `${defaultBranch}...${after}`});
             files = data.files ?? [];
+            if (files.length >= COMPARE_FILES_LIMIT) {
+                this.log.warn(`Compare ${defaultBranch}...${after} in ${owner}/${repo} returned ${files.length} files, the API's limit `
+                    + `of ${COMPARE_FILES_LIMIT}; hooks files of branch ${branch} beyond the limit may run the default branch's trusted version`);
+            }
         } catch (e) {
             this.log.warn(e, `Failed to compare ${defaultBranch}...${after} in ${owner}/${repo}; no draft onPush hooks for branch ${branch}`);
             return none;
@@ -105,10 +112,43 @@ export class OnPush {
                 })),
             };
         }
+        // validation ignores the overridden paths' rows, so prefixes repeated across this push's files are caught here
+        const duplicates = this.duplicatePrefixAnnotations(hooks);
+        if (duplicates.length > 0) {
+            return {drafts: [], overriddenPaths, annotations: duplicates};
+        }
         const drafts = hooks
             .filter(h => h.hook === "onPush" && h.push_trigger_conditions)
             .map(h => ({...h, repo_full_name: `${owner}/${repo}`, branch, branch_head_sha: after}));
         return {drafts, overriddenPaths, annotations: []};
+    }
+
+    /** One annotation per file whose pipeline prefix another of the given files also declares. */
+    private duplicatePrefixAnnotations(hooks: GhaHook[]): GhaYamlAnnotation[] {
+        const pathsByPrefix = new Map<string, Set<string>>();
+        for (const hook of hooks) {
+            if (!hook.path_to_gha_yaml) continue;
+            const paths = pathsByPrefix.get(hook.pipeline_unique_prefix) ?? new Set<string>();
+            paths.add(hook.path_to_gha_yaml);
+            pathsByPrefix.set(hook.pipeline_unique_prefix, paths);
+        }
+        const annotations: GhaYamlAnnotation[] = [];
+        for (const [prefix, paths] of pathsByPrefix) {
+            if (paths.size < 2) continue;
+            for (const path of paths) {
+                const others = [...paths].filter(p => p !== path).join(",");
+                annotations.push({
+                    annotation_level: "failure",
+                    message: `Pipeline unique prefix ${prefix} is not unique (same name used in ${others} on this branch)`,
+                    path,
+                    start_line: 1,
+                    end_line: 1,
+                    start_column: 1,
+                    end_column: 1,
+                });
+            }
+        }
+        return annotations;
     }
 
     /** Each candidate lands in exactly one of fired/skipped; a repeated prefix+config is dropped. */

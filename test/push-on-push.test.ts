@@ -630,6 +630,29 @@ describe("draft onPush overrides", () => {
         expect(runWorkflowForContextMock).not.toHaveBeenCalled();
     }, timeout);
 
+    it("a push removing a hooks file retries the PR lookup even though no candidate comes from it", async () => {
+        // only fromOther (an untouched file) remains a candidate
+        isPullRequestMergeMock.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+        collectChangesMock.mockResolvedValue({files: [HOOKS_PATH], messages: ["chore: drop hooks"]});
+        nockPush("example-app", [diffEntry(HOOKS_PATH, "removed")]);
+        await probot.receive({name: "push", payload: pushOnPushPayload});
+        expect(isPullRequestMergeMock).toHaveBeenCalledTimes(2);
+        expect(sleepMock).toHaveBeenCalledWith(3000);
+        expect(createPRCheckMock).not.toHaveBeenCalled();
+    }, timeout);
+
+    it("a push with an invalid hooks file retries the PR lookup before reporting it", async () => {
+        findTrustedHooksMock.mockResolvedValue([fromEdited]);
+        isPullRequestMergeMock.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+        collectChangesMock.mockResolvedValue({files: [HOOKS_PATH], messages: ["chore: break hooks"]});
+        const mock = nockPush("example-app", [diffEntry(HOOKS_PATH, "modified")]);
+        nockContents(mock, HOOKS_PATH, "moduleName: [unclosed\n", 1);
+        await probot.receive({name: "push", payload: pushOnPushPayload});
+        expect(isPullRequestMergeMock).toHaveBeenCalledTimes(2);
+        expect(createPRCheckMock).not.toHaveBeenCalled();
+        expect(updatePRCheckWithAnnotationsMock).not.toHaveBeenCalled();
+    }, timeout);
+
     it("a push to the default branch that edits a hooks file uses no drafts", async () => {
         const hook = onPushHook({push_trigger_conditions: {branchMatchesAny: ["main"], pusherIsAny: ["agent-bot"]}});
         findTrustedHooksMock.mockResolvedValueOnce([hook]).mockResolvedValue([]);

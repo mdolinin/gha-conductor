@@ -139,7 +139,7 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
         const lookups = sharedPushLookups(context, repoFullName);
         const onPushCandidates: OnPushCandidates = onPushEligible && !trustedSnapshotFailed
             ? await findOnPushCandidates(context, repoFullName, pushBranch, defaultBranch, trustedSnapshot)
-            : {candidates: [], draftAnnotations: []};
+            : {candidates: [], draftAnnotations: [], overriddenPaths: new Set()};
         const onPushWork = onPushCandidates.candidates.length > 0 || onPushCandidates.draftAnnotations.length > 0;
         // a direct-push failure still propagates, but only after the independent onPush path had its turn
         let directPushFailure: { error: unknown } | undefined;
@@ -269,6 +269,8 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
         candidates: PushCandidate[];
         /** validation failures of the pushed branch's changed hooks files, reported on push-status (draft) */
         draftAnnotations: GhaYamlAnnotation[];
+        /** hooks files the pushed branch changed relative to the default branch */
+        overriddenPaths: Set<string>;
     }
 
     /**
@@ -281,7 +283,7 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
     async function findOnPushCandidates(context: PushContext, repoFullName: string, branch: string, defaultBranch: string,
                                         trustedSnapshot: GhaHook[]): Promise<OnPushCandidates> {
         const payload = context.payload;
-        const none: OnPushCandidates = {candidates: [], draftAnnotations: []};
+        const none: OnPushCandidates = {candidates: [], draftAnnotations: [], overriddenPaths: new Set()};
         try {
             if (!await onPush.hasHooksForBranch(repoFullName, defaultBranch)) {
                 // for a push to the default branch the snapshot is empty, so this only serves later pushes
@@ -297,12 +299,12 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
                 const kept = await directPush.dropNewerThanBefore(context.octokit, owner, payload.repository.name,
                     groupByPrefix(trustedSnapshot), payload.before, payload.after);
                 // a push to the default branch never uses drafts
-                return {candidates: [...kept.values()].flat().map(hook => ({hook, config: "trusted" as const})), draftAnnotations: []};
+                return {...none, candidates: [...kept.values()].flat().map(hook => ({hook, config: "trusted" as const}))};
             }
             const trusted = await onPush.findTrustedHooks(repoFullName, defaultBranch);
             const owner = payload.repository.owner?.login;
             if (!owner) {
-                return {candidates: trusted.map(hook => ({hook, config: "trusted" as const})), draftAnnotations: []};
+                return {...none, candidates: trusted.map(hook => ({hook, config: "trusted" as const}))};
             }
             const hooksFileName = await getHooksFileNameFromConfig(context, repoFullName);
             const {drafts, overriddenPaths, annotations} = await onPush.buildDraftCandidates(context.octokit, owner,
@@ -314,6 +316,7 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
                     ...drafts.map(hook => ({hook, config: "draft" as const})),
                 ],
                 draftAnnotations: annotations,
+                overriddenPaths,
             };
         } catch (e) {
             app.log.error(e, `Failed to find onPush hooks for push ${payload.after} to ${branch} in repo ${repoFullName}. No onPush hooks will be triggered`);
@@ -322,7 +325,7 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
     }
 
     async function triggerOnPushHooks(context: PushContext, repoFullName: string, branch: string, pusher: string,
-                                      {candidates, draftAnnotations}: OnPushCandidates, workflowFileExtension: string, lookups: PushLookups) {
+                                      {candidates, draftAnnotations, overriddenPaths}: OnPushCandidates, workflowFileExtension: string, lookups: PushLookups) {
         const payload = context.payload;
         const owner = payload.repository.owner?.login;
         if (!owner) {
@@ -337,7 +340,9 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
             return;
         }
         const {files, messages} = await lookups.changes(owner, repo);
-        const hookFilesChanged = directPush.touchesHookFiles(groupByPrefix(candidates.map(c => c.hook)), files);
+        // a removed or invalid hooks file leaves no candidate behind, but its change still makes the PR lookup lag
+        const hookFilesChanged = directPush.touchesHookFiles(groupByPrefix(candidates.map(c => c.hook)), files)
+            || files.some(file => overriddenPaths.has(file));
         if (await lookups.isPullRequestMerge(owner, repo, branch, hookFilesChanged)) {
             app.log.info(`Push ${after} to ${branch} in ${repoFullName} is a pull request merge. No onPush hooks will be triggered`);
             return;
