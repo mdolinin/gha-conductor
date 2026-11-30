@@ -5,7 +5,7 @@ import fs from "fs";
 import path from "path";
 import {Probot, ProbotOctokit} from "probot";
 import myProbotApp from "../../src/index.js";
-import db, {gha_workflow_runs} from "../../src/db/database.js";
+import db, {gha_hooks, gha_workflow_runs} from "../../src/db/database.js";
 import {Hooks} from "../../src/hooks.js";
 import pushDirectPayload from "../fixtures/push.direct.json" with {type: "json"};
 import pushOnPushPayload from "../fixtures/push.on_push.json" with {type: "json"};
@@ -39,6 +39,10 @@ interface GitHubMock {
 // callbacks for Octokit POSTs, so requests are recorded once, by body shape, from the matcher that accepts them.
 function recorder(seen: GitHubMock, kind: keyof GitHubMock) {
     return (body: Record<string, any>) => {
+        // GET requests reach body matchers too, with an empty string body
+        if (typeof body !== "object" || body === null) {
+            return false;
+        }
         const shape: keyof GitHubMock = "inputs" in body ? "dispatches" : "head_sha" in body ? "checkCreates" : "checkUpdates";
         if (shape === kind) {
             seen[kind].push(body);
@@ -220,6 +224,40 @@ describe("onPush webhook against Postgres", () => {
 
     afterEach(() => {
         nock.cleanAll();
+    });
+
+    it("does not authorize a push to the default branch with an onPush hook added by that same push", async () => {
+        // main is cached at `before` without any onPush hook; this push adds one matching every push to main
+        await resetDb();
+        await seedHooks(hooksYaml(DIRECT_PUSH), {branchHeadSha: BEFORE});
+        const pushedYaml = `${hooksYaml(DIRECT_PUSH)}
+onPush:
+  - name: agent-ci
+    pipelineRef:
+      name: deploy
+    pipelineRunValues:
+      params:
+        COMMAND: make test
+    triggerConditions:
+      branchMatchesAny:
+        - main
+`;
+        const gh = mockGitHub();
+        nock(API).persist()
+            .get("/app").reply(200, {id: 123, slug: "example-app", name: "example-app"})
+            .get(`${R}/contents/apps%2Fexample-app%2F.gha.yaml`).query({ref: "main"})
+            .reply(200, {content: Buffer.from(pushedYaml).toString("base64")});
+        const payload = JSON.parse(JSON.stringify(pushOnPushPayload));
+        payload.ref = "refs/heads/main";
+        payload.commits[0].modified = ["apps/example-app/src/main.ts", "apps/example-app/.gha.yaml"];
+        await receivePush(payload);
+
+        // the reload made the new hook visible, but only the pre-push snapshot may authorize this push
+        const onPushRows = await gha_hooks(db).find({repo_full_name: REPO, branch: "main", hook: "onPush"}).all();
+        expect(onPushRows.map(r => r.pipeline_unique_prefix)).toEqual(["platform-example-app-agent-ci"]);
+        expect(gh.dispatches).toHaveLength(0);
+        expect(gh.checkCreates).toHaveLength(0);
+        expect(await gha_workflow_runs(db).count({repo_full_name: REPO})).toBe(0);
     });
 
     it("dispatches a trusted onPush hook once and dedupes redelivery", async () => {

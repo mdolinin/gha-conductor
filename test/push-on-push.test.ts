@@ -427,10 +427,16 @@ describe("trusted onPush triggers", () => {
     }, timeout);
 
     it("onPush errors for another branch never break the direct push path", async () => {
+        const direct = {...directHook(), branch: "agent/x", destination_branch_matcher: "agent/x"};
+        findCandidateHooksMock.mockResolvedValue(new Map([[direct.pipeline_unique_prefix, [direct]]]));
         hasHooksForBranchMock.mockRejectedValue(new Error("db down"));
         nockPush(null);
         const payload = {...clone(pushOnPushPayload), before: BEFORE};
         await expect(probot.receive({name: "push", payload})).resolves.toBeUndefined();
-        expect(runWorkflowForContextMock).not.toHaveBeenCalled();
+        expect(findCandidateHooksMock).toHaveBeenCalledWith(REPO, "agent/x", "agent-bot");
+        expect(findTrustedHooksMock).not.toHaveBeenCalled();
+        expect(runWorkflowForContextMock).toHaveBeenCalledTimes(1);
+        expect(triggeredOf(0)).toStrictEqual([direct]);
+        expect((runWorkflowForContextMock.mock.calls[0][1] as DispatchContext).hookConfig).toBeUndefined();
     }, timeout);
 });

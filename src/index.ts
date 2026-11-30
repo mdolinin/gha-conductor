@@ -149,6 +149,9 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
                 directPushFailure = {error};
             }
         }
+        if (onPushEligible && !trustedSnapshotFailed && onPushCandidates.length === 0) {
+            app.log.info(`No onPush candidates for push ${context.payload.after} to ${pushBranch} in ${repoFullName}`);
+        }
         if (onPushEligible && onPushCandidates.length > 0) {
             try {
                 const onPushExtension = pushBranch === defaultBranch
