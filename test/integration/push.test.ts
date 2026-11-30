@@ -241,6 +241,8 @@ onPush:
     triggerConditions:
       branchMatchesAny:
         - main
+      pusherIsAny:
+        - agent-bot
 `;
         const gh = mockGitHub();
         nock(API).persist()
@@ -280,10 +282,11 @@ onPush:
             HOOK_CONFIG: "trusted",
             CONCURRENCY_KEY: "platform-example-app-agent-ci-agent/x",
         });
-        expect(gh.checkCreates.map(c => c.name)).toEqual(["push-status", "push-status"]);
+        // the redelivery finds every fired hook claimed, so it adds no second (green) push-status
+        expect(gh.checkCreates.map(c => c.name)).toEqual(["push-status"]);
         expect(gh.checkCreates[0].head_sha).toBe(AFTER);
         expect(gh.checkCreates[0].output.text).toContain("- agent-ci: entry 1: pusher agent-bot");
-        expect(JSON.stringify(gh.checkUpdates.at(-1))).toContain("Already triggered by an earlier delivery of this push.");
+        expect(gh.checkUpdates.map(u => JSON.stringify(u)).join()).not.toContain("Already triggered by");
 
         const rows = await gha_workflow_runs(db).find({repo_full_name: REPO}).all();
         expect(rows).toHaveLength(1);
@@ -333,13 +336,17 @@ onPullRequest: []
         await receivePush(pushOnPushPayload);
         await receivePush(pushOnPushPayload);
 
-        // the trusted hook from the untouched file runs from main; the edited file's hook runs only as a draft, on the branch
-        expect(gh.dispatches).toHaveLength(2);
-        const byName = (prefix: string) => gh.dispatches.find(d => d.inputs.PIPELINE_NAME === `${prefix}-${AFTER}`)!;
-        const trusted = byName("platform-other-app-agent-ci");
+        // every trusted hook runs from main, including the edited file's; that file's hook also runs as a draft, on the branch
+        expect(gh.dispatches).toHaveLength(3);
+        const byName = (prefix: string, config: string) => gh.dispatches.find(d => d.inputs.PIPELINE_NAME === `${prefix}-${AFTER}`
+            && JSON.parse(d.inputs.SERIALIZED_VARIABLES).HOOK_CONFIG === config)!;
+        const trusted = byName("platform-other-app-agent-ci", "trusted");
         expect(trusted.ref).toBe("main");
         expect(JSON.parse(trusted.inputs.SERIALIZED_VARIABLES)).toMatchObject({COMMAND: "make other", HOOK_CONFIG: "trusted"});
-        const draft = byName("platform-example-app-agent-ci");
+        const trustedEdited = byName("platform-example-app-agent-ci", "trusted");
+        expect(trustedEdited.ref).toBe("main");
+        expect(JSON.parse(trustedEdited.inputs.SERIALIZED_VARIABLES)).toMatchObject({COMMAND: "make test", HOOK_CONFIG: "trusted"});
+        const draft = byName("platform-example-app-agent-ci", "draft");
         expect(draft.ref).toBe("agent/x");
         expect(JSON.parse(draft.inputs.SERIALIZED_VARIABLES)).toMatchObject({
             COMMAND: "make draft",
@@ -347,14 +354,16 @@ onPullRequest: []
             PUSH_BRANCH: "agent/x",
             CONCURRENCY_KEY: "platform-example-app-agent-ci-agent/x-draft",
         });
-        expect(gh.checkCreates.map(c => c.name)).toEqual(["push-status", "push-status (draft)", "push-status", "push-status (draft)"]);
+        // the redelivery creates neither check again
+        expect(gh.checkCreates.map(c => c.name)).toEqual(["push-status", "push-status (draft)"]);
         expect(gh.checkCreates[1].output.text).toContain("unmerged config on this branch");
         expect(gh.checkCreates[1].output.text).toContain("- agent-ci: entry 1: pusher agent-bot");
 
         const rows = await gha_workflow_runs(db).find({repo_full_name: REPO}).orderByAsc("id").all();
-        expect(rows.map(r => [r.name, r.hook_config, r.branch])).toEqual([
-            ["platform-other-app-agent-ci", "trusted", "agent/x"],
+        expect(rows.map(r => [r.name, r.hook_config, r.branch]).sort()).toEqual([
             ["platform-example-app-agent-ci", "draft", "agent/x"],
+            ["platform-example-app-agent-ci", "trusted", "agent/x"],
+            ["platform-other-app-agent-ci", "trusted", "agent/x"],
         ]);
     });
 
@@ -365,23 +374,54 @@ onPullRequest: []
         await receivePush(pushOnPushPayload);
 
         expect(gh.checkUpdates.flatMap(u => u.output?.annotations ?? [])).toEqual([]);
-        expect(gh.dispatches).toHaveLength(1);
-        expect(gh.dispatches[0].ref).toBe("agent/x");
-        expect(JSON.parse(gh.dispatches[0].inputs.SERIALIZED_VARIABLES)).toMatchObject({COMMAND: "make draft", HOOK_CONFIG: "draft"});
-        expect(gh.checkCreates.map(c => c.name)).toEqual(["push-status (draft)"]);
+        // the old path's trusted hook still runs from main; the new path's hook runs as a draft on the branch
+        expect(gh.dispatches.map(d => [d.ref, JSON.parse(d.inputs.SERIALIZED_VARIABLES).HOOK_CONFIG])).toEqual([
+            ["main", "trusted"],
+            ["agent/x", "draft"],
+        ]);
+        expect(JSON.parse(gh.dispatches[1].inputs.SERIALIZED_VARIABLES)).toMatchObject({COMMAND: "make draft", HOOK_CONFIG: "draft"});
+        expect(gh.checkCreates.map(c => c.name)).toEqual(["push-status", "push-status (draft)"]);
     });
 
-    it("an invalid draft file fails push-status (draft) with annotations and dispatches nothing from it", async () => {
+    it("an invalid draft file fails push-status (draft) with annotations; its trusted version still runs", async () => {
         const gh = mockGitHub();
         mockBranchFiles([{filename: "apps/example-app/.gha.yaml", status: "modified"}],
             {"apps/example-app/.gha.yaml": "moduleName: [unclosed\n"});
         await receivePush(pushOnPushPayload);
 
-        expect(gh.dispatches).toHaveLength(0);
-        expect(gh.checkCreates.map(c => c.name)).toEqual(["push-status (draft)"]);
-        expect(gh.checkUpdates).toHaveLength(1);
-        expect(gh.checkUpdates[0].conclusion).toBe("failure");
-        expect(gh.checkUpdates[0].output.annotations[0]).toMatchObject({path: "apps/example-app/.gha.yaml", annotation_level: "failure"});
-        expect(await gha_workflow_runs(db).count({repo_full_name: REPO})).toBe(0);
+        expect(gh.dispatches.map(d => [d.ref, JSON.parse(d.inputs.SERIALIZED_VARIABLES).HOOK_CONFIG])).toEqual([["main", "trusted"]]);
+        expect(gh.checkCreates.map(c => c.name)).toEqual(["push-status", "push-status (draft)"]);
+        const failed = gh.checkUpdates.filter(u => u.conclusion === "failure");
+        expect(failed).toHaveLength(1);
+        expect(failed[0].output.annotations[0]).toMatchObject({path: "apps/example-app/.gha.yaml", annotation_level: "failure"});
+        const rows = await gha_workflow_runs(db).find({repo_full_name: REPO}).all();
+        expect(rows.map(r => [r.name, r.hook_config])).toEqual([["platform-example-app-agent-ci", "trusted"]]);
+    });
+
+    it("a branch that breaks one hooks file and edits another still runs every trusted hook on push-status", async () => {
+        await seedHooks(OTHER_APP_ON_PUSH, {branchHeadSha: BEFORE, path: "apps/other-app/.gha.yaml"});
+        const gh = mockGitHub();
+        mockBranchFiles([
+            {filename: "apps/example-app/.gha.yaml", status: "modified"},
+            {filename: "apps/other-app/.gha.yaml", status: "modified"},
+        ], {
+            "apps/example-app/.gha.yaml": "moduleName: [unclosed\n",
+            "apps/other-app/.gha.yaml": OTHER_APP_ON_PUSH.replace("COMMAND: make other", "COMMAND: make other draft"),
+        });
+        await receivePush(pushOnPushPayload);
+
+        // the broken file's trusted hook is dispatched under push-status, next to the other file's trusted hook
+        const trusted = gh.dispatches.map(d => JSON.parse(d.inputs.SERIALIZED_VARIABLES));
+        expect(gh.dispatches.every(d => d.ref === "main")).toBe(true);
+        expect(trusted.map(v => [v.COMMAND, v.HOOK_CONFIG]).sort()).toEqual([["make other", "trusted"], ["make test", "trusted"]]);
+        expect(gh.checkCreates.map(c => c.name)).toEqual(["push-status", "push-status (draft)"]);
+        expect(gh.checkCreates[0].output.text).toContain("- agent-ci: entry 1: pusher agent-bot");
+        const rows = await gha_workflow_runs(db).find({repo_full_name: REPO}).all();
+        expect(rows.map(r => [r.name, r.hook_config, r.pr_check_id]).sort()).toEqual([
+            ["platform-example-app-agent-ci", "trusted", 7n],
+            ["platform-other-app-agent-ci", "trusted", 7n],
+        ]);
+        // no draft runs while any changed hooks file is invalid
+        expect(gh.checkUpdates.filter(u => u.conclusion === "failure")).toHaveLength(1);
     });
 });
