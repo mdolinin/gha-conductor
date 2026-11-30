@@ -256,7 +256,8 @@ Push runs use the same variable names as PR runs, so existing shared pipelines w
 | `PUSH_BEFORE_SHA`, `PUSH_AFTER_SHA`, `PUSH_BRANCH`, `PUSH_PUSHER`, `PUSH_FORCED` | from the push payload (`PUSH_FORCED` is `"true"` or `"false"`) |
 | `CONCURRENCY_KEY`                                                      | `<teamNamespace>-<moduleName>-<hook name>-<branch>` (also set on PR merge runs)  |
 
-`TRIGGER_EVENT` and `CONCURRENCY_KEY` are set for `onBranchMerge` and `onPush` runs. Pipeline `params` (shared or per pipeline) are merged last, so they can override them.
+`TRIGGER_EVENT` and `CONCURRENCY_KEY` are set for `onBranchMerge` and `onPush` runs. For `onBranchMerge` runs, pipeline `params` (shared or per pipeline) are merged last, so they can override them.
+For `onPush` runs the app-set variables (`HOOK_CONFIG`, `TRIGGER_EVENT`, `CONCURRENCY_KEY`, `PR_*` and `PUSH_*`) are merged last and cannot be overridden by `params`.
 Pipelines that comment on `PR_NUMBER` must guard on `PR_NUMBER != ''`.
 
 ### Concurrency

@@ -269,8 +269,13 @@ export class Hooks {
                 } : {}),
                 ...(isPushHook ? {HOOK_CONFIG: runHookConfig} : {}),
             };
-            // merge all shared and pipeline params and common_serialized_variables
-            let serialized_variables = {
+            // merge all shared and pipeline params and common_serialized_variables. onPush params come from
+            // config a branch may control (drafts), so for onPush runs the app-set variables always win.
+            let serialized_variables = isPushHook ? {
+                ...sharedParams,
+                ...pipelineParams,
+                ...common_serialized_variables
+            } : {
                 ...common_serialized_variables,
                 ...sharedParams,
                 ...pipelineParams

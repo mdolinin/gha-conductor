@@ -1029,6 +1029,28 @@ describe('gha hooks', () => {
                 }
             });
 
+            it('onPush params can never override the app-set variables', async () => {
+                const dispatch = vi.fn().mockResolvedValue({status: 204});
+                const draftCtx = {
+                    ...pushCtx, branch: "agent/x", hookConfig: "draft" as const,
+                    variables: {...pushCtx.variables, PUSH_PUSHER: "agent-bot", PUSH_BRANCH: "agent/x"},
+                };
+                const spoofing = {
+                    ...pushHook,
+                    shared_params: {HOOK_CONFIG: "trusted", PUSH_BRANCH: "main"},
+                    pipeline_params: {COMMAND: "make draft", CONCURRENCY_KEY: "x", PUSH_PUSHER: "y", TRIGGER_EVENT: "pull_request"},
+                };
+                // @ts-ignore
+                await hooks.runWorkflowForContext(makeOctokit(dispatch), draftCtx, new Set<GhaHook>([spoofing]), 1);
+                const vars = JSON.parse(dispatch.mock.calls[0][0].inputs.SERIALIZED_VARIABLES);
+                expect(vars.HOOK_CONFIG).toBe("draft");
+                expect(vars.CONCURRENCY_KEY).toBe("namespace1-module1-hook1-agent/x-draft");
+                expect(vars.PUSH_PUSHER).toBe("agent-bot");
+                expect(vars.PUSH_BRANCH).toBe("agent/x");
+                expect(vars.TRIGGER_EVENT).toBe("push");
+                expect(vars.COMMAND).toBe("make draft");
+            });
+
             it('non-push hooks get no HOOK_CONFIG', async () => {
                 const dispatch = vi.fn().mockResolvedValue({status: 204});
                 // @ts-ignore
