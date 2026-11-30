@@ -1195,3 +1195,86 @@ describe('getGhaHooks directPush', () => {
         for (const h of hooks) expect(h).not.toHaveProperty("direct_push_pushers");
     });
 });
+
+describe('onPush schema', () => {
+    const loader = new GhaLoader({info: vi.fn(), error: vi.fn(), warn: vi.fn(), debug: vi.fn()} as unknown as Logger);
+
+    const buildYaml = (triggerConditions: string) => `
+moduleName: example-c
+teamNamespace: domain-b
+
+onPullRequest: []
+
+onPush:
+  - name: deploy
+    pipelineRef:
+      name: common-job
+    pipelineRunValues:
+      params:
+        COMMAND: make deploy
+    triggerConditions:
+${triggerConditions}
+`;
+
+    const validate = async (yaml: string) => {
+        findAllMock.mockReturnValueOnce([]);
+        const octokit = {
+            request: vi.fn().mockResolvedValue({
+                data: {content: Buffer.from(yaml).toString('base64')},
+                status: 200
+            }),
+        };
+        const diffEntries = [{filename: ".gha.yaml", contents_url: "contents_url"}];
+        // @ts-ignore
+        return loader.validateGhaYamlFiles(octokit, ".gha.yaml", diffEntries);
+    };
+
+    const failures = (annotations: any[]) => annotations.filter(a => a.annotation_level === "failure");
+
+    it('accepts the documented example', async () => {
+        const annotations = await validate(buildYaml(`      branchMatchesAny: ["main"]
+      anyOf:
+        - commitMessageContainsAny:
+            - "[deploy example-app]"
+          fileChangesMatchAny:
+            - "apps/example-app/**"
+        - pusherIsAny: ["release-bot"]`));
+        expect(annotations).toEqual([]);
+    });
+
+    it('accepts a top-level pusherIsAny with an entry that has only fileChangesMatchAny', async () => {
+        const annotations = await validate(buildYaml(`      branchMatchesAny: ["main"]
+      pusherIsAny: ["release-bot"]
+      anyOf:
+        - fileChangesMatchAny: ["apps/example-app/**"]`));
+        expect(annotations).toEqual([]);
+    });
+
+    const invalid: Array<[string, string]> = [
+        ['an empty anyOf', `      branchMatchesAny: ["main"]
+      pusherIsAny: ["release-bot"]
+      anyOf: []`],
+        ['an empty anyOf entry', `      branchMatchesAny: ["main"]
+      pusherIsAny: ["release-bot"]
+      anyOf:
+        - {}`],
+        ['an entry with only fileChangesMatchAny and no top-level pusher or message', `      branchMatchesAny: ["main"]
+      anyOf:
+        - fileChangesMatchAny: ["apps/example-app/**"]`],
+        ['a too short pusherIsAny string', `      branchMatchesAny: ["main"]
+      pusherIsAny: ["ab"]`],
+        ['an unknown key in triggerConditions', `      branchMatchesAny: ["main"]
+      pusherIsAny: ["release-bot"]
+      foo: ["bar"]`],
+        ['an unknown key in an anyOf entry', `      branchMatchesAny: ["main"]
+      anyOf:
+        - pusherIsAny: ["release-bot"]
+          foo: ["bar"]`],
+        ['a missing branchMatchesAny', `      pusherIsAny: ["release-bot"]`],
+    ];
+
+    it.each(invalid)('rejects %s', async (_name, conditions) => {
+        const annotations = await validate(buildYaml(conditions));
+        expect(failures(annotations).length).toBeGreaterThan(0);
+    });
+});

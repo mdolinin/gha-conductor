@@ -92,7 +92,7 @@ export type TheCommitMessageContainsAnySchema = [string, ...string[]];
  * Workflow to run on Github branch merge event
  */
 export type TheOnBranchMergeSchema = PropertiesOnBranchMergeItems[];
-export type PropertiesOnPullRequestCloseItems = OnPullRequestCloseHookSchema;
+export type PropertiesOnPushItems = OnPushHookSchema;
 /**
  * name of the hook, must be unique in the .gha.yaml file
  */
@@ -105,22 +105,79 @@ export type GHAWorkflowNameSchema2 = string;
  * branch name for GHA workflow if different from default
  */
 export type TheRefSchema2 = string;
-export type PropertiesOnPullRequestCloseItemsAnyOf0PropertiesTriggerConditionsPropertiesFileChangesMatchAnyItems =
-  FileChangeMatcherSchema2;
 /**
- * Glob to match files in the PR
+ * Conditions to trigger the GHA workflow on a push. branchMatchesAny is required; at least one pusherIsAny or commitMessageContainsAny must be present, at the top level or in every anyOf entry.
  */
-export type FileChangeMatcherSchema2 = string;
+export type OnPushTriggerConditionsSchema = (
+  | {
+      [k: string]: unknown;
+    }
+  | {
+      anyOf: {
+        [k: string]: unknown;
+      }[];
+      [k: string]: unknown;
+    }
+) & {
+  branchMatchesAny: TheBranchMatchesAnySchema;
+  fileChangesMatchAny?: TheFileChangesMatchAnySchema2;
+  commitMessageContainsAny?: TheCommitMessageContainsAnySchema1;
+  pusherIsAny?: ThePusherIsAnySchema1;
+  anyOf?: TheAnyOfSchema;
+};
 /**
- * List of globs that will trigger the GHA workflow, if files change in the PR match any of these globs
+ * Globs; matches when the pushed branch matches any of them.
+ *
+ * @minItems 1
  */
-export type TheFileChangesMatchAnySchema2 =
-  PropertiesOnPullRequestCloseItemsAnyOf0PropertiesTriggerConditionsPropertiesFileChangesMatchAnyItems[];
+export type TheBranchMatchesAnySchema = [string, ...string[]];
 /**
- * Workflows to run on Github pull request close event, but not merged.
+ * Globs; matches when any file changed by the push matches any of them.
+ *
+ * @minItems 1
  */
-export type TheOnPullRequestCloseSchema = PropertiesOnPullRequestCloseItems[];
-export type PropertiesOnSlashCommandItems = OnSlashCommandHookSchema;
+export type TheFileChangesMatchAnySchema2 = [string, ...string[]];
+/**
+ * Case-sensitive substrings; matches when any commit message in the push contains any of them.
+ *
+ * @minItems 1
+ */
+export type TheCommitMessageContainsAnySchema1 = [string, ...string[]];
+/**
+ * Exact, case-sensitive logins; matches when the push sender is any of them.
+ *
+ * @minItems 1
+ */
+export type ThePusherIsAnySchema1 = [string, ...string[]];
+/**
+ * OR of AND groups: the push matches when every condition in at least one entry matches.
+ *
+ * @minItems 1
+ */
+export type TheAnyOfSchema = [OnPushAnyOfEntrySchema, ...OnPushAnyOfEntrySchema[]];
+/**
+ * Globs; matches when any file changed by the push matches any of them.
+ *
+ * @minItems 1
+ */
+export type TheFileChangesMatchAnySchema3 = [string, ...string[]];
+/**
+ * Case-sensitive substrings; matches when any commit message in the push contains any of them.
+ *
+ * @minItems 1
+ */
+export type TheCommitMessageContainsAnySchema2 = [string, ...string[]];
+/**
+ * Exact, case-sensitive logins; matches when the push sender is any of them.
+ *
+ * @minItems 1
+ */
+export type ThePusherIsAnySchema2 = [string, ...string[]];
+/**
+ * Workflow to run on a push to a branch
+ */
+export type TheOnPushSchema = PropertiesOnPushItems[];
+export type PropertiesOnPullRequestCloseItems = OnPullRequestCloseHookSchema;
 /**
  * name of the hook, must be unique in the .gha.yaml file
  */
@@ -133,6 +190,34 @@ export type GHAWorkflowNameSchema3 = string;
  * branch name for GHA workflow if different from default
  */
 export type TheRefSchema3 = string;
+export type PropertiesOnPullRequestCloseItemsAnyOf0PropertiesTriggerConditionsPropertiesFileChangesMatchAnyItems =
+  FileChangeMatcherSchema2;
+/**
+ * Glob to match files in the PR
+ */
+export type FileChangeMatcherSchema2 = string;
+/**
+ * List of globs that will trigger the GHA workflow, if files change in the PR match any of these globs
+ */
+export type TheFileChangesMatchAnySchema4 =
+  PropertiesOnPullRequestCloseItemsAnyOf0PropertiesTriggerConditionsPropertiesFileChangesMatchAnyItems[];
+/**
+ * Workflows to run on Github pull request close event, but not merged.
+ */
+export type TheOnPullRequestCloseSchema = PropertiesOnPullRequestCloseItems[];
+export type PropertiesOnSlashCommandItems = OnSlashCommandHookSchema;
+/**
+ * name of the hook, must be unique in the .gha.yaml file
+ */
+export type HookNameSchema4 = string;
+/**
+ * GHA workflow name to run, w/o file extension
+ */
+export type GHAWorkflowNameSchema4 = string;
+/**
+ * branch name for GHA workflow if different from default
+ */
+export type TheRefSchema4 = string;
 export type PropertiesOnSlashCommandItemsAnyOf0PropertiesTriggerConditionsPropertiesSlashCommandsItems =
   SlashCommandMatcherSchema;
 /**
@@ -153,7 +238,7 @@ export type FileChangeMatcherSchema3 = string;
 /**
  * List of globs that will trigger the GHA workflow, if files change in the PR match any of these globs
  */
-export type TheFileChangesMatchAnySchema3 =
+export type TheFileChangesMatchAnySchema5 =
   PropertiesOnSlashCommandItemsAnyOf0PropertiesTriggerConditionsPropertiesFileChangesMatchAnyItems[];
 /**
  * Workflows to run on Github slash command comments
@@ -169,6 +254,7 @@ export interface TheRootSchema {
   sharedParams?: TheSharedParamsSchema;
   onPullRequest: TheOnPullRequestSchema;
   onBranchMerge?: TheOnBranchMergeSchema;
+  onPush?: TheOnPushSchema;
   onPullRequestClose?: TheOnPullRequestCloseSchema;
   onSlashCommand?: TheOnSlashCommandSchema;
   [k: string]: unknown;
@@ -266,13 +352,13 @@ export interface TheDirectPushSchema {
   commitMessageContainsAny?: TheCommitMessageContainsAnySchema;
 }
 /**
- * Workflow to run on Github pull request close event, but not merged.
+ * Workflow to run on a push to a branch
  */
-export interface OnPullRequestCloseHookSchema {
+export interface OnPushHookSchema {
   name: HookNameSchema2;
   pipelineRef: ThePipelineRefSchema2;
   pipelineRunValues: ThePipelineRunValuesSchema2;
-  triggerConditions: TheTriggerConditionsSchema2;
+  triggerConditions: OnPushTriggerConditionsSchema;
   [k: string]: unknown;
 }
 /**
@@ -297,21 +383,21 @@ export interface TheParamsSchema2 {
   [k: string]: unknown;
 }
 /**
- * Conditions to trigger the GHA workflow
+ * A group of conditions that must all match.
  */
-export interface TheTriggerConditionsSchema2 {
-  fileChangesMatchAny: TheFileChangesMatchAnySchema2;
-  directPush?: never;
-  [k: string]: unknown;
+export interface OnPushAnyOfEntrySchema {
+  fileChangesMatchAny?: TheFileChangesMatchAnySchema3;
+  commitMessageContainsAny?: TheCommitMessageContainsAnySchema2;
+  pusherIsAny?: ThePusherIsAnySchema2;
 }
 /**
- * Workflow to run when a slash command is issued on a PR
+ * Workflow to run on Github pull request close event, but not merged.
  */
-export interface OnSlashCommandHookSchema {
+export interface OnPullRequestCloseHookSchema {
   name: HookNameSchema3;
   pipelineRef: ThePipelineRefSchema3;
   pipelineRunValues: ThePipelineRunValuesSchema3;
-  triggerConditions: TheTriggerConditionsSchema3;
+  triggerConditions: TheTriggerConditionsSchema2;
   [k: string]: unknown;
 }
 /**
@@ -338,9 +424,48 @@ export interface TheParamsSchema3 {
 /**
  * Conditions to trigger the GHA workflow
  */
+export interface TheTriggerConditionsSchema2 {
+  fileChangesMatchAny: TheFileChangesMatchAnySchema4;
+  directPush?: never;
+  [k: string]: unknown;
+}
+/**
+ * Workflow to run when a slash command is issued on a PR
+ */
+export interface OnSlashCommandHookSchema {
+  name: HookNameSchema4;
+  pipelineRef: ThePipelineRefSchema4;
+  pipelineRunValues: ThePipelineRunValuesSchema4;
+  triggerConditions: TheTriggerConditionsSchema3;
+  [k: string]: unknown;
+}
+/**
+ * Reference to the GHA workflow to run
+ */
+export interface ThePipelineRefSchema4 {
+  name: GHAWorkflowNameSchema4;
+  ref?: TheRefSchema4;
+  [k: string]: unknown;
+}
+/**
+ * Values to pass to the GHA workflow
+ */
+export interface ThePipelineRunValuesSchema4 {
+  params: TheParamsSchema4;
+  [k: string]: unknown;
+}
+/**
+ * Parameters to pass to the GHA workflow
+ */
+export interface TheParamsSchema4 {
+  [k: string]: unknown;
+}
+/**
+ * Conditions to trigger the GHA workflow
+ */
 export interface TheTriggerConditionsSchema3 {
   slashCommands: TheSlashCommandsSchema;
-  fileChangesMatchAny: TheFileChangesMatchAnySchema3;
+  fileChangesMatchAny: TheFileChangesMatchAnySchema5;
   directPush?: never;
   [k: string]: unknown;
 }
