@@ -713,6 +713,22 @@ describe("draft onPush overrides", () => {
         expect(updatePRCheckWithAnnotationsMock).not.toHaveBeenCalled();
     }, timeout);
 
+    it("a failure while building drafts keeps every trusted hook running and creates no draft check", async () => {
+        const buildSpy = vi.spyOn(OnPush.prototype, "buildDraftCandidates").mockRejectedValue(new Error("boom"));
+        try {
+            nockPush("example-app");
+            await probot.receive({name: "push", payload: pushOnPushPayload});
+            expect(buildSpy).toHaveBeenCalledTimes(1);
+            expect(createPRCheckMock).toHaveBeenCalledTimes(1);
+            expect(createPRCheckMock.mock.calls[0][5]).toBe("trusted");
+            expect(updatePRCheckWithAnnotationsMock).not.toHaveBeenCalled();
+            expect(runWorkflowForContextMock).toHaveBeenCalledTimes(1);
+            expect(dispatchOf("trusted").hooks).toStrictEqual([fromEdited, fromOther]);
+        } finally {
+            buildSpy.mockRestore();
+        }
+    }, timeout);
+
     it("a push to the default branch that edits a hooks file uses no drafts", async () => {
         const hook = onPushHook({push_trigger_conditions: {branchMatchesAny: ["main"], pusherIsAny: ["agent-bot"]}});
         findTrustedHooksMock.mockResolvedValueOnce([hook]).mockResolvedValue([]);

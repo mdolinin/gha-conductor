@@ -309,14 +309,23 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
             if (!owner) {
                 return {...none, candidates: trusted.map(hook => ({hook, config: "trusted" as const}))};
             }
-            const hooksFileName = await getHooksFileNameFromConfig(context, repoFullName);
-            const {drafts, overriddenPaths, annotations} = await onPush.buildDraftCandidates(context.octokit, owner,
-                payload.repository.name, defaultBranch, branch, payload.after, hooksFileName, ghaLoader);
+            const trustedCandidates = trusted.map(hook => ({hook, config: "trusted" as const}));
+            // drafts are optional: a failure while building them never costs the push its trusted hooks
+            let draftCandidates: Awaited<ReturnType<OnPush["buildDraftCandidates"]>>;
+            try {
+                const hooksFileName = await getHooksFileNameFromConfig(context, repoFullName);
+                draftCandidates = await onPush.buildDraftCandidates(context.octokit, owner,
+                    payload.repository.name, defaultBranch, branch, payload.after, hooksFileName, ghaLoader);
+            } catch (e) {
+                app.log.warn(e, `Failed to build draft onPush hooks for push ${payload.after} to ${branch} in repo ${repoFullName}. Only trusted onPush hooks will be evaluated`);
+                return {...none, candidates: trustedCandidates};
+            }
+            const {drafts, overriddenPaths, annotations} = draftCandidates;
             // a branch never removes trusted hooks: the default branch's version of every hook always runs,
             // and the branch's edited hooks run in addition as drafts
             return {
                 candidates: [
-                    ...trusted.map(hook => ({hook, config: "trusted" as const})),
+                    ...trustedCandidates,
                     ...drafts.map(hook => ({hook, config: "draft" as const})),
                 ],
                 draftAnnotations: annotations,
