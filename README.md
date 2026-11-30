@@ -256,7 +256,7 @@ Push runs use the same variable names as PR runs, so existing shared pipelines w
 | `PUSH_BEFORE_SHA`, `PUSH_AFTER_SHA`, `PUSH_BRANCH`, `PUSH_PUSHER`, `PUSH_FORCED` | from the push payload (`PUSH_FORCED` is `"true"` or `"false"`) |
 | `CONCURRENCY_KEY`                                                      | `<teamNamespace>-<moduleName>-<hook name>-<branch>` (also set on PR merge runs)  |
 
-`TRIGGER_EVENT` and `CONCURRENCY_KEY` are set only for `onBranchMerge` runs. Pipeline `params` can override `CONCURRENCY_KEY`.
+`TRIGGER_EVENT` and `CONCURRENCY_KEY` are set for `onBranchMerge` and `onPush` runs. Pipeline `params` (shared or per pipeline) are merged last, so they can override them.
 Pipelines that comment on `PR_NUMBER` must guard on `PR_NUMBER != ''`.
 
 ### Concurrency
@@ -545,7 +545,7 @@ Migrations are written so the previous version keeps working against the migrate
   If you roll back to an earlier version, runs started by a direct push have no PR number and their `push-status` check
   may not be updated by the older version; PR runs are unaffected.
 
-- **onPush hooks** add migration `0007` (new `onPush` hook type, `push_trigger_conditions` on `gha_hooks`, `hook_config` on `gha_workflow_runs`).
+- **v1.25.0 (onPush hooks)** adds migration `0007` (new `onPush` hook type, `push_trigger_conditions` on `gha_hooks`, `hook_config` on `gha_workflow_runs`).
   Apply it before deploying. If you roll back to an earlier image, that image rewrites hook rows without `onPush` hooks when it reloads them.
   After upgrading again, force a full reload: add the `gha-conductor:load` label to a PR, or delete the repo's rows from `gha_hooks`.
 
