@@ -569,40 +569,60 @@ describe('gha_checks', () => {
         });
 
         it.each([
-            ['in_progress', workflowJobInProgressPayload, null],
-            ['completed', workflowJobCompletedPayload, 'success'],
-        ])('creates the check on %s, binds the run and then updates it', async (action, payload: any, conclusion) => {
-            findOneMock.mockImplementation(unbound);
+            ['not bound to a run yet', null],
+            ['bound to this run', workflowJobCompletedPayload.workflow_job.run_id],
+        ])('creates the check on completed when the row is %s, binds the run and then completes it', async (_, boundRunId) => {
+            findOneMock.mockImplementation((query: any) => ({...unbound(query), workflow_run_id: boundRunId}));
             const createCheckMock = vi.fn().mockResolvedValue({data: {id: 42, status: 'queued', details_url: 'url'}});
-            const updateCheckMock = vi.fn().mockResolvedValue({data: {id: 42, status: action}});
+            const updateCheckMock = vi.fn().mockResolvedValue({data: {id: 42, status: 'completed'}});
             const octokit = {
                 rest: {
                     checks: {create: createCheckMock, update: updateCheckMock},
                     actions: {downloadJobLogsForWorkflowRun: vi.fn().mockResolvedValue({data: 'logs'})},
                 }
             };
-            if (action === 'in_progress') {
-                // @ts-ignore
-                await checks.updateWorkflowRunCheckInProgress(octokit, payload);
-            } else {
-                // @ts-ignore
-                await checks.updateWorkflowRunCheckCompleted(octokit, payload);
-            }
+            // @ts-ignore
+            await checks.updateWorkflowRunCheckCompleted(octokit, workflowJobCompletedPayload);
             expect(createCheckMock).toHaveBeenCalledWith(expect.objectContaining({
                 name: 'domain-a-example-b-build',
                 status: 'queued',
-                details_url: `https://github.com/mdolinin/mono-repo-example/actions/runs/${payload.workflow_job.run_id}`,
+                details_url: `https://github.com/mdolinin/mono-repo-example/actions/runs/${workflowJobCompletedPayload.workflow_job.run_id}`,
             }));
             expect(updateMock).toHaveBeenCalledWith({id: 1}, {
-                workflow_run_id: payload.workflow_job.run_id,
-                workflow_job_id: payload.workflow_job.id,
+                workflow_run_id: workflowJobCompletedPayload.workflow_job.run_id,
+                workflow_job_id: workflowJobCompletedPayload.workflow_job.id,
                 status: 'queued',
                 check_run_id: 42,
                 workflow_run_url: 'url',
             });
-            expect(updateCheckMock).toHaveBeenCalledWith(expect.objectContaining({check_run_id: 42, status: action}));
-            expect(updateMock).toHaveBeenCalledWith(expect.objectContaining({check_run_id: 42}), {status: action, conclusion});
+            expect(updateCheckMock).toHaveBeenCalledWith(expect.objectContaining({check_run_id: 42, status: 'completed', conclusion: 'success'}));
+            expect(updateMock).toHaveBeenCalledWith(expect.objectContaining({check_run_id: 42}), {status: 'completed', conclusion: 'success'});
             expect(logMock.warn).toHaveBeenCalledWith(expect.stringContaining('has no check yet'));
+        });
+
+        it('does not create the check on in_progress, which can race the queued event', async () => {
+            findOneMock.mockImplementation(unbound);
+            const createCheckMock = vi.fn();
+            const updateCheckMock = vi.fn();
+            const octokit = {rest: {checks: {create: createCheckMock, update: updateCheckMock}}};
+            // @ts-ignore
+            await checks.updateWorkflowRunCheckInProgress(octokit, workflowJobInProgressPayload);
+            expect(createCheckMock).not.toHaveBeenCalled();
+            expect(updateCheckMock).not.toHaveBeenCalled();
+            expect(logMock.warn).toHaveBeenCalledWith(expect.stringContaining('Check run id is not exist'));
+        });
+
+        it('leaves a row bound to another workflow run alone', async () => {
+            findOneMock.mockImplementation((query: any) => ({...unbound(query), workflow_run_id: 111}));
+            const createCheckMock = vi.fn();
+            const updateCheckMock = vi.fn();
+            const octokit = {rest: {checks: {create: createCheckMock, update: updateCheckMock}}};
+            // @ts-ignore
+            await checks.updateWorkflowRunCheckCompleted(octokit, workflowJobCompletedPayload);
+            expect(createCheckMock).not.toHaveBeenCalled();
+            expect(updateCheckMock).not.toHaveBeenCalled();
+            expect(updateMock).not.toHaveBeenCalled();
+            expect(logMock.warn).toHaveBeenCalledWith(expect.stringContaining('is bound to run 111'));
         });
 
         it('skips the update when creating the missing check fails', async () => {

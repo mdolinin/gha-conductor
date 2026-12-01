@@ -504,14 +504,21 @@ export class GhaChecks {
 
     /**
      * The run's row with its per-run check, creating the check first when the queued event never did (its delivery
-     * was lost or failed). Without it the run's later updates would be skipped and it would never count as finished.
+     * was lost or failed). Without it the run would never count as finished and its aggregate check would stay in
+     * progress. Only the completed event does this: in_progress can arrive together with queued (a runner that picks
+     * the job up at once), and both would create a check. A row bound to another workflow run is left alone.
      */
-    private async withWorkflowRunCheck(octokit: InstanceType<typeof ProbotOctokit>, payload: WorkflowJobEvent,
+    private async withWorkflowRunCheck(octokit: InstanceType<typeof ProbotOctokit>, payload: WorkflowJobCompletedEvent,
                                        workflowRun: GhaWorkflowRuns): Promise<GhaWorkflowRuns | null> {
         if (workflowRun.check_run_id) {
             return workflowRun;
         }
-        this.log.warn(`Workflow run ${workflowRun.pipeline_run_name} has no check yet (queued event missed); creating it on ${payload.action}`);
+        const runId = payload.workflow_job.run_id;
+        if (workflowRun.workflow_run_id !== null && Number(workflowRun.workflow_run_id) !== runId) {
+            this.log.warn(`Workflow run ${workflowRun.pipeline_run_name} (id ${workflowRun.id}) is bound to run ${workflowRun.workflow_run_id}, not ${runId}; not creating its check`);
+            return null;
+        }
+        this.log.warn(`Workflow run ${workflowRun.pipeline_run_name} has no check yet (queued event missed); creating it on completed`);
         return await this.createWorkflowRunCheck(octokit, payload, workflowRun);
     }
 
@@ -612,10 +619,8 @@ export class GhaChecks {
             this.log.warn(`Workflow run ${workflowJob.name} is not exist in db`);
             return;
         }
-        const withCheck = await this.withWorkflowRunCheck(octokit, payload, workflowRun);
-        if (withCheck) {
-            await this.updateWorkflowRunCheck(octokit, payload.repository.owner.login, payload.repository.name, withCheck, "in_progress", null);
-        }
+        // a run without a check is skipped here and gets it on completed (see withWorkflowRunCheck)
+        await this.updateWorkflowRunCheck(octokit, payload.repository.owner.login, payload.repository.name, workflowRun, "in_progress", null);
     }
 
     async updateWorkflowRunCheckCompleted(octokit: InstanceType<typeof ProbotOctokit>, payload: WorkflowJobCompletedEvent) {
