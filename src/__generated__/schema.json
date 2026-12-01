@@ -121,7 +121,7 @@
         "name": "hook",
         "isNullable": false,
         "hasDefault": false,
-        "typeId": 16452,
+        "typeId": 19101,
         "typeName": "HOOK_TYPE"
       },
       {
@@ -172,6 +172,13 @@
         "hasDefault": false,
         "typeId": 25,
         "typeName": "TEXT"
+      },
+      {
+        "name": "push_trigger_conditions",
+        "isNullable": true,
+        "hasDefault": false,
+        "typeId": 3802,
+        "typeName": "JSONB"
       },
       {
         "name": "repo_full_name",
@@ -231,8 +238,15 @@
         "name": "hook",
         "isNullable": false,
         "hasDefault": false,
-        "typeId": 16452,
+        "typeId": 19101,
         "typeName": "HOOK_TYPE"
+      },
+      {
+        "name": "hook_config",
+        "isNullable": false,
+        "hasDefault": true,
+        "typeId": 25,
+        "typeName": "TEXT"
       },
       {
         "name": "id",

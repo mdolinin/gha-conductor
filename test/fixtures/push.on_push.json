@@ -1,0 +1,96 @@
+{
+  "ref": "refs/heads/agent/x",
+  "before": "1111111111111111111111111111111111111111",
+  "after": "2222222222222222222222222222222222222222",
+  "repository": {
+    "id": 2000,
+    "node_id": "R_2000",
+    "name": "example-repo",
+    "full_name": "example-org/example-repo",
+    "private": false,
+    "owner": {
+      "login": "example-org",
+      "id": 1000,
+      "node_id": "O_1000",
+      "type": "Organization",
+      "site_admin": false,
+      "name": "example-org"
+    },
+    "html_url": "https://github.com/example-org/example-repo",
+    "fork": false,
+    "url": "https://github.com/example-org/example-repo",
+    "default_branch": "main",
+    "master_branch": "main",
+    "created_at": 1700000000,
+    "updated_at": "2026-11-27T10:00:00Z",
+    "pushed_at": 1764237600
+  },
+  "pusher": {
+    "name": "agent-bot",
+    "email": "agent-bot@example.com"
+  },
+  "sender": {
+    "login": "agent-bot",
+    "id": 3001,
+    "node_id": "U_3001",
+    "type": "Bot",
+    "site_admin": false
+  },
+  "installation": {
+    "id": 44167724,
+    "node_id": "I_44167724"
+  },
+  "created": false,
+  "deleted": false,
+  "forced": false,
+  "base_ref": null,
+  "compare": "https://github.com/example-org/example-repo/compare/111111111111...222222222222",
+  "commits": [
+    {
+      "id": "2222222222222222222222222222222222222222",
+      "tree_id": "3333333333333333333333333333333333333333",
+      "distinct": true,
+      "message": "feat(example-app): agent change",
+      "timestamp": "2026-11-27T10:00:00Z",
+      "url": "https://github.com/example-org/example-repo/commit/2222222222222222222222222222222222222222",
+      "author": {
+        "name": "agent-bot",
+        "email": "agent-bot@example.com",
+        "username": "agent-bot"
+      },
+      "committer": {
+        "name": "agent-bot",
+        "email": "agent-bot@example.com",
+        "username": "agent-bot"
+      },
+      "added": [],
+      "removed": [],
+      "modified": [
+        "apps/example-app/src/main.ts"
+      ]
+    }
+  ],
+  "head_commit": {
+    "id": "2222222222222222222222222222222222222222",
+    "tree_id": "3333333333333333333333333333333333333333",
+    "distinct": true,
+    "message": "feat(example-app): agent change",
+    "timestamp": "2026-11-27T10:00:00Z",
+    "url": "https://github.com/example-org/example-repo/commit/2222222222222222222222222222222222222222",
+    "author": {
+      "name": "agent-bot",
+      "email": "agent-bot@example.com",
+      "username": "agent-bot"
+    },
+    "committer": {
+      "name": "agent-bot",
+      "email": "agent-bot@example.com",
+      "username": "agent-bot"
+    },
+    "added": [],
+    "removed": [],
+    "modified": [
+      "apps/example-app/src/main.ts"
+    ]
+  }
+}

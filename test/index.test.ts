@@ -472,6 +472,83 @@ describe("gha-conductor app", () => {
         expect(mock.pendingMocks()).toStrictEqual([]);
     }, timeout);
 
+    describe("onPush replay check", () => {
+        function mockPrRequests() {
+            return nock("https://api.github.com")
+                .post("/app/installations/44167724/access_tokens")
+                .reply(200, {token: "test", permissions: {pull_requests: "write"}})
+                .get("/repos/mdolinin/mono-repo-example/contents/.github%2Fgha-conductor-config.yaml")
+                .reply(200, "gha_hooks_file: .gha.yaml")
+                .get("/repos/mdolinin/mono-repo-example/pulls/27")
+                .reply(200, {mergeable: true, merge_commit_sha: "b2a4cf69f2f60bc8d91cd23dcd80bf571736dee8", base: {ref: "main"}})
+                .get("/repos/mdolinin/mono-repo-example/pulls/27/files")
+                .reply(200, [{filename: ".gha.yaml"}]);
+        }
+
+        const onPushHook = (branches: string[]) => ({
+            hook: "onPush", hook_name: "deploy", push_trigger_conditions: {branchMatchesAny: branches, pusherIsAny: ["release-bot"]},
+        }) as unknown as GhaHook;
+
+        it("creates a neutral onpush-replay check when the PR changes an onPush hook", async () => {
+            loadGhaHooksMock.mockResolvedValueOnce({hooks: [onPushHook(["main"])], hookFilesModified: new Set([])});
+            const created: any[] = [];
+            const mock = mockPrRequests()
+                .get("/repos/mdolinin/mono-repo-example/activity")
+                .query(true)
+                .reply(200, [])
+                .post("/repos/mdolinin/mono-repo-example/check-runs", (body: any) => {
+                    created.push(body);
+                    return body.name === "onpush-replay";
+                })
+                .reply(200, {id: 99});
+            await probot.receive({name: "pull_request", payload: pullRequestOpenedPayload});
+            expect(created).toHaveLength(1);
+            expect(created[0]).toMatchObject({
+                name: "onpush-replay", head_sha: pullRequestOpenedPayload.pull_request.head.sha,
+                status: "completed", conclusion: "neutral",
+            });
+            expect(created[0].output.summary).toContain("no recent pushes to main");
+            expect(mock.pendingMocks()).toStrictEqual([]);
+        }, timeout);
+
+        it("creates no replay check when the PR changes no matching onPush hook", async () => {
+            loadGhaHooksMock.mockResolvedValueOnce({hooks: [onPushHook(["release/*"])], hookFilesModified: new Set([])});
+            const created: any[] = [];
+            const mock = mockPrRequests()
+                .post("/repos/mdolinin/mono-repo-example/check-runs", (body: any) => {
+                    created.push(body);
+                    return true;
+                })
+                .reply(200, {id: 99});
+            await probot.receive({name: "pull_request", payload: pullRequestOpenedPayload});
+            expect(created.filter(b => b.name === "onpush-replay")).toHaveLength(0);
+            nock.cleanAll();
+            expect(mock).toBeDefined();
+        }, timeout);
+
+        it("still finishes the PR flow when the activity request fails, and replays last", async () => {
+            loadGhaHooksMock.mockResolvedValueOnce({hooks: [onPushHook(["main"])], hookFilesModified: new Set([])});
+            const order: string[] = [];
+            runWorkflowMock.mockImplementationOnce(async () => {
+                order.push("runWorkflow");
+                return [];
+            });
+            const mock = mockPrRequests()
+                .get("/repos/mdolinin/mono-repo-example/activity")
+                .query(true)
+                .reply(() => {
+                    order.push("activity");
+                    return [500, {message: "boom"}];
+                })
+                .post("/repos/mdolinin/mono-repo-example/check-runs", () => true)
+                .reply(200, {id: 99});
+            await probot.receive({name: "pull_request", payload: pullRequestOpenedPayload});
+            expect(order).toEqual(["runWorkflow", "activity"]);
+            expect(updatePRCheckNoPipelinesTriggeredMock).toHaveBeenCalledTimes(1);
+            expect(mock.pendingMocks()).toStrictEqual([]);
+        }, timeout);
+    });
+
     it("when PR opened with not valid .gha.yaml files, create pr-status check with status failed and annotate failures in PR changes", async () => {
         const annotationsForCheck = [{
             annotation_level: "failure" as "failure" | "warning" | "notice",
@@ -826,6 +903,16 @@ describe("gha-conductor app", () => {
     it("when user click re-run link on failed pr-status, trigger all pr workflows again", async () => {
         await probot.receive({name: "check_run", payload: prStatuscheckRunReRequestedPayload});
         expect(triggerReRunPRCheckMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("when user click re-run link on failed push-status (draft), trigger the check's workflows again", async () => {
+        const payload = {
+            ...prStatuscheckRunReRequestedPayload,
+            check_run: {...prStatuscheckRunReRequestedPayload.check_run, name: "push-status (draft)"},
+        };
+        await probot.receive({name: "check_run", payload: payload as any});
+        expect(triggerReRunPRCheckMock).toHaveBeenCalledTimes(1);
+        expect(triggerReRunWorkflowRunCheckMock).not.toHaveBeenCalled();
     });
 
     it("when user click re-run checks button on PR, trigger workflows again", async () => {

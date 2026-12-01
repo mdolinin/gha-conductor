@@ -2,9 +2,10 @@ import type {components as webhooks} from "@octokit/openapi-webhooks-types";
 import {Logger, ProbotOctokit} from "probot";
 import type {RestEndpointMethodTypes} from "@octokit/plugin-rest-endpoint-methods";
 import db, {gha_workflow_runs} from "./db/database.js";
+import type {HookType} from "./__generated__/_enums.js";
 import {GhaWorkflowRuns} from "./__generated__/index.js";
 import {anyOf, not} from "@databases/pg-typed";
-import {TriggeredWorkflow} from "./hooks.js";
+import type {HookConfig, TriggeredWorkflow} from "./hooks.js";
 import type {TriggerEvent} from "./gha_loader.js";
 
 type CheckRunRerequestedEvent = webhooks["schemas"]["webhook-check-run-rerequested"];
@@ -19,12 +20,16 @@ const ansiPattern = [
 ].join('|');
 const ansiRegex = new RegExp(ansiPattern, 'g');
 
+/** GitHub accepts at most this many annotations in one check run update */
+const MAX_ANNOTATIONS_PER_UPDATE = 50;
+
 export enum PRCheckName {
     PRStatus = "pr-status",
     PRMerge = "pr-merge",
     PRClose = "pr-close",
     PRSlashCommand = "pr-slash-command",
-    PushStatus = "push-status"
+    PushStatus = "push-status",
+    PushStatusDraft = "push-status (draft)"
 }
 
 export enum PRCheckAction {
@@ -96,9 +101,13 @@ export class GhaChecks {
         return prNumber === null ? `push ${sha}` : `${prefix}${prNumber}`;
     }
 
-    private hookToCheckName(hookType: "onBranchMerge" | "onPullRequest" | "onPullRequestClose" | "onSlashCommand", triggerEvent: TriggerEvent = "pull_request") {
-        if (triggerEvent === "push") {
-            return PRCheckName.PushStatus;
+    /**
+     * The only place a check name is derived, from (hook, trigger_event, hook_config). A draft push run always maps
+     * to `push-status (draft)`, so it can never create or update the required `push-status` check.
+     */
+    private hookToCheckName(hookType: HookType, triggerEvent: TriggerEvent = "pull_request", hookConfig: HookConfig = "trusted") {
+        if (triggerEvent === "push" || hookType === "onPush") {
+            return hookConfig === "draft" ? PRCheckName.PushStatusDraft : PRCheckName.PushStatus;
         }
         switch (hookType) {
             case "onPullRequest":
@@ -112,13 +121,46 @@ export class GhaChecks {
         }
     }
 
+    private runCheckName(run: GhaWorkflowRuns) {
+        return this.hookToCheckName(run.hook, run.trigger_event as TriggerEvent, run.hook_config as HookConfig);
+    }
+
+    /** merge and push runs are reported on the merge commit / pushed sha, PR runs on the PR head */
+    private checkSha(hookType: HookType, mergeCommitSha: string, headSha: string) {
+        return hookType === "onBranchMerge" || hookType === "onPush" ? mergeCommitSha : headSha;
+    }
+
+    /**
+     * An onPush check keeps its trigger reasons in output.text, set at creation. Updates that rebuild the output
+     * re-send it, read from the check itself. Other checks have no text, so they skip the extra API call.
+     */
+    private async existingCheckText(octokit: InstanceType<typeof ProbotOctokit>, owner: string, repo: string,
+                                    checkRunId: number | null, hookType: HookType): Promise<{ text?: string }> {
+        if (hookType !== "onPush" || !checkRunId) {
+            return {};
+        }
+        try {
+            const resp = await octokit.rest.checks.get({owner, repo, check_run_id: Number(checkRunId)});
+            const text = resp.data.output?.text;
+            return text ? {text} : {};
+        } catch (error) {
+            this.log.warn({err: error}, `Failed to read output text of check ${checkRunId}, updating it without the text`);
+            return {};
+        }
+    }
+
+    private detailsText(prCheck: { detailsText?: string }): { text?: string } {
+        return prCheck.detailsText ? {text: prCheck.detailsText} : {};
+    }
+
     async createPRCheck(octokit: InstanceType<typeof ProbotOctokit>, pull_request: {
         number: number | null;
         head: { sha: string };
         base: { repo: { name: string; owner: { login: string } } }
-    }, hookType: "onBranchMerge" | "onPullRequest" | "onPullRequestClose" | "onSlashCommand", merge_commit_sha: string, triggerEvent: TriggerEvent = "pull_request") {
-        const checkName = this.hookToCheckName(hookType, triggerEvent);
-        const sha = hookType === "onBranchMerge" ? merge_commit_sha : pull_request.head.sha;
+    }, hookType: HookType, merge_commit_sha: string, triggerEvent: TriggerEvent = "pull_request",
+                        hookConfig: HookConfig = "trusted", detailsText?: string) {
+        const checkName = this.hookToCheckName(hookType, triggerEvent, hookConfig);
+        const sha = this.checkSha(hookType, merge_commit_sha, pull_request.head.sha);
         const label = this.targetLabel(pull_request.number, sha);
         this.log.info(`Creating ${checkName} check for ${pull_request.base.repo.owner.login}/${pull_request.base.repo.name} ${label}`);
         const params: RestEndpointMethodTypes["checks"]["create"]["parameters"] = {
@@ -130,7 +172,8 @@ export class GhaChecks {
             started_at: new Date().toISOString(),
             output: {
                 title: "Processing hooks",
-                summary: `Processing hooks for ${hookType} to determine workflows to run`
+                summary: `Processing hooks for ${hookType} to determine workflows to run`,
+                ...(detailsText ? {text: detailsText} : {}),
             }
         }
         let checkRunUrl = this.checksUrl(pull_request.base.repo.owner.login, pull_request.base.repo.name, pull_request.number);
@@ -143,17 +186,17 @@ export class GhaChecks {
         } catch (error) {
             this.log.error(error, `Failed to create ${checkName} check for ${label}`);
         }
-        return {checkRunId, checkName, checkRunUrl, hookType};
+        return {checkRunId, checkName, checkRunUrl, hookType, ...(detailsText ? {detailsText} : {})};
     }
 
     async createWorkflowRunCheckErrored(octokit: InstanceType<typeof ProbotOctokit>, pull_request: {
         number: number | null;
         head: { sha: string };
         base: { repo: { name: string; owner: { login: string } } }
-    }, hookType: "onBranchMerge" | "onPullRequest" | "onPullRequestClose" | "onSlashCommand", merge_commit_sha: string, erroredWorkflow: TriggeredWorkflow) {
+    }, hookType: HookType, merge_commit_sha: string, erroredWorkflow: TriggeredWorkflow) {
         const {checkName} = this.parseHeadShaFromJobName(erroredWorkflow.name);
         this.log.info(`Creating ${checkName} check for ${pull_request.base.repo.owner.login}/${pull_request.base.repo.name}#${this.targetLabel(pull_request.number, pull_request.head.sha, "")}`);
-        const sha = hookType === "onBranchMerge" ? merge_commit_sha : pull_request.head.sha;
+        const sha = this.checkSha(hookType, merge_commit_sha, pull_request.head.sha);
         const summary = `<details><summary>❌: ${checkName}</summary><p>\n` +
             `\n` +
             `\n` +
@@ -217,7 +260,8 @@ export class GhaChecks {
         checkRunId: number;
         checkName: string,
         checkRunUrl: string,
-        hookType: "onBranchMerge" | "onPullRequest" | "onPullRequestClose" | "onSlashCommand"
+        hookType: HookType,
+        detailsText?: string
     }, summary?: string) {
         this.log.info(`Update ${prCheck.checkName} check for ${pull_request.base.repo.owner.login}/${pull_request.base.repo.name}#${this.targetLabel(pull_request.number, pull_request.head.sha, "")}`);
         const params: RestEndpointMethodTypes["checks"]["update"]["parameters"] = {
@@ -229,7 +273,8 @@ export class GhaChecks {
             completed_at: new Date().toISOString(),
             output: {
                 title: "No workflows to run",
-                summary: summary ?? `No workflows to run for hook ${prCheck.hookType}`
+                summary: summary ?? `No workflows to run for hook ${prCheck.hookType}`,
+                ...this.detailsText(prCheck),
             }
         };
         try {
@@ -246,7 +291,7 @@ export class GhaChecks {
         number: number | null;
         head: { sha: string };
         base: { repo: { name: string; owner: { login: string } } }
-    }, prCheck: { checkRunId: number; checkName: string, checkRunUrl: string }, annotationsForCheck: {
+    }, prCheck: { checkRunId: number; checkName: string, checkRunUrl: string, detailsText?: string }, annotationsForCheck: {
         annotation_level: "failure" | "notice" | "warning";
         message: string;
         path: string;
@@ -254,6 +299,10 @@ export class GhaChecks {
         end_line: number
     }[]) {
         this.log.info(`Update  ${prCheck.checkName} check for ${pull_request.base.repo.owner.login}/${pull_request.base.repo.name}#${this.targetLabel(pull_request.number, pull_request.head.sha, "")}`);
+        // GitHub accepts at most 50 annotations per check update
+        const shown = annotationsForCheck.slice(0, MAX_ANNOTATIONS_PER_UPDATE);
+        const hidden = annotationsForCheck.length - shown.length;
+        const summary = "Issues found in .gha.yml files" + (hidden > 0 ? `\n\n${hidden} more annotations not shown.` : "");
         const params: RestEndpointMethodTypes["checks"]["update"]["parameters"] = {
             owner: pull_request.base.repo.owner.login,
             repo: pull_request.base.repo.name,
@@ -263,8 +312,9 @@ export class GhaChecks {
             completed_at: new Date().toISOString(),
             output: {
                 title: "Issues found in .gha.yml files",
-                summary: "Issues found in .gha.yml files",
-                annotations: annotationsForCheck,
+                summary,
+                ...this.detailsText(prCheck),
+                annotations: shown,
             }
         };
         try {
@@ -285,7 +335,8 @@ export class GhaChecks {
         checkRunId: number;
         checkName: string,
         checkRunUrl: string,
-        hookType: "onBranchMerge" | "onPullRequest" | "onPullRequestClose" | "onSlashCommand"
+        hookType: HookType,
+        detailsText?: string
     }, erroredWorkflows: TriggeredWorkflow[]) {
         this.log.info(`Update ${prCheck.checkName} check for ${pull_request.base.repo.owner.login}/${pull_request.base.repo.name}#${this.targetLabel(pull_request.number, pull_request.head.sha, "")}`);
         let summary = "❌Errored workflows:\n"
@@ -320,7 +371,8 @@ export class GhaChecks {
             completed_at: new Date().toISOString(),
             output: {
                 title: "All workflows errored. Nothing to do",
-                summary: summary
+                summary: summary,
+                ...this.detailsText(prCheck),
             }
         };
         try {
@@ -353,7 +405,8 @@ export class GhaChecks {
         checkRunId: number;
         checkName: string,
         checkRunUrl: string,
-        hookType: "onBranchMerge" | "onPullRequest" | "onPullRequestClose" | "onSlashCommand"
+        hookType: HookType,
+        detailsText?: string
     }) {
         this.log.info(`Update ${prCheck.checkName} check for ${pull_request.base.repo.owner.login}/${pull_request.base.repo.name}#${this.targetLabel(pull_request.number, pull_request.head.sha, "")}`);
         const workflowRuns = await gha_workflow_runs(db).find({
@@ -369,7 +422,8 @@ export class GhaChecks {
             status: "queued",
             output: {
                 title: "Workflow runs are queued",
-                summary: summary
+                summary: summary,
+                ...this.detailsText(prCheck),
             },
             actions: this.getAvailableActions()
         };
@@ -403,7 +457,7 @@ export class GhaChecks {
                 this.log.error("Failed to parse head sha from pipeline name " + workflowJob.name);
                 return;
             }
-            const sha = workflowRun.hook === "onBranchMerge" ? workflowRun.merge_commit_sha : headSha;
+            const sha = this.checkSha(workflowRun.hook, workflowRun.merge_commit_sha, headSha);
             const summary = this.formatGHCheckSummary(workflowRun, "", "queued", null);
             let params: RestEndpointMethodTypes["checks"]["create"]["parameters"] = {
                 owner: payload.repository.owner.login,
@@ -574,6 +628,7 @@ export class GhaChecks {
                 hook: workflowRun.hook,
             }).all();
             const summary = await this.formatGHCheckSummaryAll(octokit, payload.repository.owner.login, payload.repository.name, allPRWorkflowRuns, "in_progress");
+            const text = await this.existingCheckText(octokit, payload.repository.owner.login, payload.repository.name, workflowRun.pr_check_id, workflowRun.hook);
             const params: RestEndpointMethodTypes["checks"]["update"]["parameters"] = {
                 owner: payload.repository.owner.login,
                 repo: payload.repository.name,
@@ -581,11 +636,12 @@ export class GhaChecks {
                 status: "in_progress",
                 output: {
                     title: "Workflow runs in progress",
-                    summary: summary
+                    summary: summary,
+                    ...text,
                 },
                 actions: this.getAvailableActions()
             };
-            const checkName = this.hookToCheckName(workflowRun.hook, workflowRun.trigger_event as TriggerEvent);
+            const checkName = this.runCheckName(workflowRun);
             try {
                 await octokit.rest.checks.update(params);
                 this.log.info(`Updating ${checkName} check with id ${workflowRun.pr_check_id} for ${this.targetLabel(workflowRun.pr_number, workflowRun.head_sha)} in progress`);
@@ -745,6 +801,7 @@ export class GhaChecks {
                     this.log.warn(`Check run id is not exist for workflow run ${workflowJob.name}`);
                     return;
                 }
+                const text = await this.existingCheckText(octokit, owner, repo, prCheckId, allPRWorkflowRuns[0].hook);
                 const params: RestEndpointMethodTypes["checks"]["update"]["parameters"] = {
                     owner: owner,
                     repo: repo,
@@ -754,11 +811,12 @@ export class GhaChecks {
                     completed_at: new Date().toISOString(),
                     output: {
                         title: "All workflow runs completed",
-                        summary: summary
+                        summary: summary,
+                        ...text,
                     },
                     actions: actions
                 };
-                const checkName = this.hookToCheckName(allPRWorkflowRuns[0].hook, allPRWorkflowRuns[0].trigger_event as TriggerEvent);
+                const checkName = this.runCheckName(allPRWorkflowRuns[0]);
                 try {
                     await octokit.rest.checks.update(params);
                     this.log.info(`Updating ${checkName} check with id ${prCheckId} for ${prLabel} completed`);
@@ -785,7 +843,7 @@ export class GhaChecks {
         if (prWorkflowRuns.hook !== "onBranchMerge") {
             return;
         }
-        const checkName = this.hookToCheckName(prWorkflowRuns.hook);
+        const checkName = this.runCheckName(prWorkflowRuns);
         const checkRunUrl = `https://github.com/${owner}/${repo}/runs/${prWorkflowRuns.pr_check_id}`
         const prComment = `# ${checkName} completed with ${conclusion}\n` +
             `**[Check run](${checkRunUrl})**\n` +
@@ -904,9 +962,11 @@ export class GhaChecks {
     }
 
     private async reCreatePrCheck(prRelatedWorkflowRun: GhaWorkflowRuns, octokit: InstanceType<typeof ProbotOctokit>, pr_check_id: number, owner: string, repo: string) {
-        const checkName = this.hookToCheckName(prRelatedWorkflowRun.hook, prRelatedWorkflowRun.trigger_event as TriggerEvent);
+        const checkName = this.runCheckName(prRelatedWorkflowRun);
         this.log.info(`Re-creating ${checkName} check for ${owner}/${repo}#${prRelatedWorkflowRun.pr_number ?? prRelatedWorkflowRun.head_sha}`);
-        const sha = prRelatedWorkflowRun.hook === "onBranchMerge" ? prRelatedWorkflowRun.merge_commit_sha : prRelatedWorkflowRun.head_sha;
+        const sha = this.checkSha(prRelatedWorkflowRun.hook, prRelatedWorkflowRun.merge_commit_sha, prRelatedWorkflowRun.head_sha);
+        // the new check replaces the old one, so it carries over the old check's trigger reasons
+        const text = await this.existingCheckText(octokit, owner, repo, pr_check_id, prRelatedWorkflowRun.hook);
         const params: RestEndpointMethodTypes["checks"]["create"]["parameters"] = {
             owner: owner,
             repo: repo,
@@ -917,6 +977,7 @@ export class GhaChecks {
             output: {
                 title: "Workflows re-run in progress",
                 summary: "All workflows that belong to this check are re-run",
+                ...text,
             },
             actions: this.getAvailableActions(),
         };
@@ -1018,6 +1079,7 @@ export class GhaChecks {
         const title = this.getTitleFrom(status);
         const actions = this.getAvailableActions(conclusion);
         const summary = await this.formatGHCheckSummaryAll(octokit, owner, repo, updatedWorkflowRuns);
+        const text = await this.existingCheckText(octokit, owner, repo, checkId, prRelatedWorkflowRuns[0].hook);
 
         // Update the check run with current status
         const params: RestEndpointMethodTypes["checks"]["update"]["parameters"] = {
@@ -1027,7 +1089,8 @@ export class GhaChecks {
             status: status,
             output: {
                 title: title,
-                summary: summary
+                summary: summary,
+                ...text,
             },
             actions: actions
         };

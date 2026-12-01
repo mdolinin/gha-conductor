@@ -1,9 +1,9 @@
 import {afterAll, beforeEach, describe, expect, it} from "vitest";
 import db, {gha_hooks, gha_workflow_runs} from "../../src/db/database.js";
 import {DirectPush} from "../../src/direct_push.js";
-import {Hooks} from "../../src/hooks.js";
+import {Hooks, mapToHook} from "../../src/hooks.js";
 import {withAdvisoryLock} from "../../src/db/locks.js";
-import {DIRECT_PUSH, hooksYaml, REPO, resetDb, seedHooks, silentLog} from "./helpers.js";
+import {DIRECT_PUSH, hooksYaml, ON_PUSH_YAML, REPO, resetDb, seedHooks, silentLog} from "./helpers.js";
 
 const SHA = "2222222222222222222222222222222222222222";
 
@@ -52,6 +52,23 @@ describe("direct push hooks in Postgres", () => {
     });
 });
 
+describe("onPush hooks in Postgres", () => {
+    beforeEach(resetDb);
+
+    it("stores an onPush row with push_trigger_conditions JSONB", async () => {
+        const conditions = {branchMatchesAny: ["agent/*"], anyOf: [{pusherIsAny: ["agent-bot"]}]};
+        await gha_hooks(db).insert({
+            repo_full_name: REPO, branch: "main", hook: "onPush", hook_name: "push-deploy", pipeline_name: "deploy",
+            pipeline_unique_prefix: "p", pipeline_params: {}, file_changes_matcher: "",
+            push_trigger_conditions: conditions,
+        });
+        const rows = await gha_hooks(db).find({repo_full_name: REPO}).all();
+        expect(rows).toHaveLength(1);
+        expect(rows[0].hook).toBe("onPush");
+        expect(rows[0].push_trigger_conditions).toEqual(conditions);
+    });
+});
+
 describe("workflow run records in Postgres", () => {
     const hooks = new Hooks(silentLog);
     // a direct-push record, or with a PR number the record the PR merge path builds
@@ -67,6 +84,19 @@ describe("workflow run records in Postgres", () => {
         expect(rows.map(r => [r.id, r.pr_number, r.trigger_event])).toEqual([[push.id, null, "push"], [pr.id, 12, "pull_request"]]);
     });
 
+    it("defaults hook_config to trusted", async () => {
+        await hooks.createNewRun("p", SHA, SHA, "deploy", {}, null, 7, "onBranchMerge", REPO, false, "push");
+        const rows = await gha_workflow_runs(db).find({repo_full_name: REPO}).all();
+        expect(rows[0].hook_config).toBe("trusted");
+    });
+
+    it("rejects a hook_config other than trusted or draft", async () => {
+        await expect(hooks.createNewRun("p", SHA, SHA, "deploy", {}, null, 7, "onPush", REPO, false, "push", "x" as any))
+            .rejects.toThrow(/gha_workflow_runs_hook_config_check/);
+        await hooks.createNewRun("p", SHA, SHA, "deploy", {}, null, 7, "onPush", REPO, false, "push", "draft");
+        expect(await gha_workflow_runs(db).count({repo_full_name: REPO})).toBe(1);
+    });
+
     it("claimRun claims a commit once per branch", async () => {
         expect(await hooks.claimRun(run(), "main")).not.toBeNull();
         expect(await hooks.claimRun(run(), "main")).toBeNull();
@@ -76,6 +106,21 @@ describe("workflow run records in Postgres", () => {
         expect(await hooks.claimRun(run(), "release")).not.toBeNull();
         const rows = await gha_workflow_runs(db).find({repo_full_name: REPO}).orderByAsc("id").all();
         expect(rows.map(r => r.branch)).toEqual(["main", "release"]);
+    });
+
+    it("claimRun keeps trusted and draft claims separate", async () => {
+        const pushRun = (hookConfig: "trusted" | "draft") => (hooks as any).buildRunRecord("platform-example-app-deploy", SHA, SHA,
+            "deploy", {PIPELINE_NAME: "deploy"}, null, 7, "onPush", REPO, false, "push", hookConfig);
+        expect(await hooks.claimRun(pushRun("trusted"), "agent/x")).not.toBeNull();
+        expect(await hooks.claimRun(pushRun("draft"), "agent/x")).not.toBeNull();
+        expect(await hooks.claimRun(pushRun("draft"), "agent/x")).toBeNull();
+        expect(await hooks.claimRun(pushRun("trusted"), "agent/x")).toBeNull();
+        // an onBranchMerge run of the same prefix and commit is a separate claim from onPush runs
+        expect(await hooks.claimRun(run(), "agent/x")).not.toBeNull();
+        const rows = await gha_workflow_runs(db).find({repo_full_name: REPO}).orderByAsc("id").all();
+        expect(rows.map(r => [r.hook, r.hook_config, r.trigger_event])).toEqual([
+            ["onPush", "trusted", "push"], ["onPush", "draft", "push"], ["onBranchMerge", "trusted", "push"],
+        ]);
     });
 
     it("claimRun does not let a failed, unbound dispatch block a retry", async () => {
@@ -105,5 +150,28 @@ describe("workflow run records in Postgres", () => {
         });
         expect(await Promise.all(claims)).toEqual([null, null, null, null]);
         expect(await gha_workflow_runs(db).count({repo_full_name: REPO})).toBe(1);
+    });
+});
+
+describe("onPush hooks in Postgres", () => {
+    beforeEach(resetDb);
+
+    it("stores push_trigger_conditions as JSONB and round-trips through mapToHook", async () => {
+        await seedHooks(ON_PUSH_YAML);
+        await seedHooks(hooksYaml(""), {path: "apps/other/.gha.yaml"});
+        const rows = await gha_hooks(db).find({repo_full_name: REPO, hook: "onPush"}).all();
+        expect(rows).toHaveLength(1);
+        const [row] = rows;
+        expect(row.file_changes_matcher).toBe("");
+        expect(row.destination_branch_matcher).toBeNull();
+        expect(row.direct_push_pushers).toBeNull();
+        const hook = mapToHook(row);
+        expect(hook.push_trigger_conditions).toEqual({
+            branchMatchesAny: ["main"],
+            fileChangesMatchAny: ["apps/example-app/src/**"],
+            anyOf: [{pusherIsAny: ["release-bot"]}, {commitMessageContainsAny: ["bump image"]}],
+        });
+        const other = await gha_hooks(db).find({repo_full_name: REPO, hook: "onBranchMerge"}).all();
+        expect(mapToHook(other[0]).push_trigger_conditions).toBeUndefined();
     });
 });

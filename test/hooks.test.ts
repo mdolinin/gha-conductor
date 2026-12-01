@@ -742,9 +742,19 @@ describe('gha hooks', () => {
             pr_check_id: prCheckId,
             hook: 'onPullRequest',
             repo_full_name: repoFullName,
+            hook_config: 'trusted',
             status: 'completed',
             conclusion: 'failure',
         });
+    });
+
+    it('store new draft onPush run with its hook_config and push trigger event', async () => {
+        await hooks.createNewRun('p', 'sha1', 'sha1', 'p-sha1', {}, null, 2, "onPush", "test/repo", false, "push", "draft");
+        expect(insertMock).toHaveBeenCalledWith(expect.objectContaining({
+            hook: 'onPush',
+            trigger_event: 'push',
+            hook_config: 'draft',
+        }));
     });
 
     describe('dispatch run details', () => {
@@ -938,6 +948,118 @@ describe('gha hooks', () => {
             const vars = JSON.parse(dispatch.mock.calls[0][0].inputs.SERIALIZED_VARIABLES);
             expect(vars.CONCURRENCY_KEY).toBe("custom");
         });
+        describe('onPush', () => {
+            const pushHook = {...mergeHook, hook: "onPush" as HookType, pipeline_ref: "main"};
+
+            it('draft onPush dispatches on the pushed branch', async () => {
+                const dispatch = vi.fn().mockResolvedValue({status: 204});
+                const octokit = makeOctokit(dispatch);
+                const claimSpy = vi.spyOn(hooks, "claimRun");
+                const draftCtx = {...pushCtx, branch: "agent/x", hookConfig: "draft" as const};
+                try {
+                    // @ts-ignore
+                    await hooks.runWorkflowForContext(octokit, draftCtx, new Set<GhaHook>([pushHook]), 1);
+                    const call = dispatch.mock.calls[0][0];
+                    expect(call.ref).toBe("agent/x");
+                    // the workflow definition is read from the same ref it is dispatched on
+                    expect(octokit.rest.repos.getContent).toHaveBeenCalledWith(expect.objectContaining({ref: "agent/x"}));
+                    const vars = JSON.parse(call.inputs.SERIALIZED_VARIABLES);
+                    expect(vars.HOOK_CONFIG).toBe("draft");
+                    expect(vars.TRIGGER_EVENT).toBe("push");
+                    // draft runs get their own concurrency group, so they never cancel or queue behind trusted runs
+                    expect(vars.CONCURRENCY_KEY).toBe("namespace1-module1-hook1-agent/x-draft");
+                    expect(claimSpy).toHaveBeenCalledWith(expect.objectContaining({
+                        hook: "onPush", hook_config: "draft", trigger_event: "push",
+                    }), "agent/x");
+                } finally {
+                    claimSpy.mockRestore();
+                }
+            });
+
+            it('draft onPush without pipeline_ref still dispatches on the pushed branch', async () => {
+                const dispatch = vi.fn().mockResolvedValue({status: 204});
+                const draftCtx = {...pushCtx, branch: "agent/x", hookConfig: "draft" as const};
+                // @ts-ignore
+                await hooks.runWorkflowForContext(makeOctokit(dispatch), draftCtx, new Set<GhaHook>([{...pushHook, pipeline_ref: undefined}]), 1);
+                expect(dispatch.mock.calls[0][0].ref).toBe("agent/x");
+            });
+
+            it('trusted onPush keeps pipelineRef.ref', async () => {
+                const dispatch = vi.fn().mockResolvedValue({status: 204});
+                const claimSpy = vi.spyOn(hooks, "claimRun");
+                const ctx = {...pushCtx, branch: "feature/y"};
+                try {
+                    // @ts-ignore
+                    await hooks.runWorkflowForContext(makeOctokit(dispatch), ctx, new Set<GhaHook>([{...pushHook, pipeline_ref: "release-tools"}]), 1);
+                    const call = dispatch.mock.calls[0][0];
+                    expect(call.ref).toBe("release-tools");
+                    const vars = JSON.parse(call.inputs.SERIALIZED_VARIABLES);
+                    expect(vars.HOOK_CONFIG).toBe("trusted");
+                    expect(vars.TRIGGER_EVENT).toBe("push");
+                    expect(vars.CONCURRENCY_KEY).toBe("namespace1-module1-hook1-feature/y");
+                    expect(claimSpy).toHaveBeenCalledWith(expect.objectContaining({
+                        hook: "onPush", hook_config: "trusted",
+                    }), "feature/y");
+                } finally {
+                    claimSpy.mockRestore();
+                }
+            });
+
+            it('a draft ctx never makes a non-onPush hook draft', async () => {
+                const dispatch = vi.fn().mockResolvedValue({status: 204});
+                const claimSpy = vi.spyOn(hooks, "claimRun");
+                const draftCtx = {...pushCtx, branch: "agent/x", hookConfig: "draft" as const};
+                try {
+                    // @ts-ignore
+                    await hooks.runWorkflowForContext(makeOctokit(dispatch), draftCtx, new Set<GhaHook>([{...mergeHook, pipeline_ref: "release-tools"}]), 1);
+                    // @ts-ignore
+                    await hooks.runWorkflowForContext(makeOctokit(dispatch), draftCtx, new Set<GhaHook>([mergeHook]), 1);
+                    expect(dispatch.mock.calls.map(c => c[0].ref)).toEqual(["release-tools", "main"]);
+                    for (const [call] of dispatch.mock.calls) {
+                        const vars = JSON.parse(call.inputs.SERIALIZED_VARIABLES);
+                        expect(vars.CONCURRENCY_KEY).toBe("namespace1-module1-hook1-agent/x");
+                        expect(vars).not.toHaveProperty("HOOK_CONFIG");
+                    }
+                    expect(claimSpy).toHaveBeenCalledTimes(2);
+                    for (const [record] of claimSpy.mock.calls) {
+                        expect(record).toEqual(expect.objectContaining({hook: "onBranchMerge", hook_config: "trusted"}));
+                    }
+                } finally {
+                    claimSpy.mockRestore();
+                }
+            });
+
+            it('onPush params can never override the app-set variables', async () => {
+                const dispatch = vi.fn().mockResolvedValue({status: 204});
+                const draftCtx = {
+                    ...pushCtx, branch: "agent/x", hookConfig: "draft" as const,
+                    variables: {...pushCtx.variables, PUSH_PUSHER: "agent-bot", PUSH_BRANCH: "agent/x"},
+                };
+                const spoofing = {
+                    ...pushHook,
+                    shared_params: {HOOK_CONFIG: "trusted", PUSH_BRANCH: "main"},
+                    pipeline_params: {COMMAND: "make draft", CONCURRENCY_KEY: "x", PUSH_PUSHER: "y", TRIGGER_EVENT: "pull_request"},
+                };
+                // @ts-ignore
+                await hooks.runWorkflowForContext(makeOctokit(dispatch), draftCtx, new Set<GhaHook>([spoofing]), 1);
+                const vars = JSON.parse(dispatch.mock.calls[0][0].inputs.SERIALIZED_VARIABLES);
+                expect(vars.HOOK_CONFIG).toBe("draft");
+                expect(vars.CONCURRENCY_KEY).toBe("namespace1-module1-hook1-agent/x-draft");
+                expect(vars.PUSH_PUSHER).toBe("agent-bot");
+                expect(vars.PUSH_BRANCH).toBe("agent/x");
+                expect(vars.TRIGGER_EVENT).toBe("push");
+                expect(vars.COMMAND).toBe("make draft");
+            });
+
+            it('non-push hooks get no HOOK_CONFIG', async () => {
+                const dispatch = vi.fn().mockResolvedValue({status: 204});
+                // @ts-ignore
+                await hooks.runWorkflowForContext(makeOctokit(dispatch), pushCtx, new Set<GhaHook>([mergeHook]), 1);
+                const vars = JSON.parse(dispatch.mock.calls[0][0].inputs.SERIALIZED_VARIABLES);
+                expect(vars).not.toHaveProperty("HOOK_CONFIG");
+            });
+        });
+
         describe('claimRun dedupe', () => {
             const runInsert = {
                 name: "namespace1-module1-hook1",
@@ -949,6 +1071,7 @@ describe('gha hooks', () => {
                 pr_check_id: 1,
                 hook: "onBranchMerge" as const,
                 repo_full_name: "owner_login/repo_name",
+                hook_config: "trusted",
             };
 
             it('first claim inserts', async () => {
@@ -961,6 +1084,7 @@ describe('gha hooks', () => {
                     name: "namespace1-module1-hook1",
                     merge_commit_sha: "after_sha",
                     hook: "onBranchMerge",
+                    hook_config: "trusted",
                     branch: "main",
                 });
                 expect(txQueryMock).toHaveBeenCalledTimes(1);
@@ -994,6 +1118,7 @@ describe('gha hooks', () => {
                     name: "namespace1-module1-hook1",
                     merge_commit_sha: "after_sha",
                     hook: "onBranchMerge",
+                    hook_config: "trusted",
                     branch: "release",
                 });
                 expect(insertMock).toHaveBeenCalledWith({...runInsert, branch: "release"});
@@ -1044,6 +1169,21 @@ describe('gha hooks', () => {
                     name: "namespace1-module1-hook1-after_sha",
                     error: expect.stringContaining("Failed to record workflow run")
                 })]);
+            });
+
+            it('claimRun filters by the run hook and hook_config', async () => {
+                existingRunsMock.mockResolvedValueOnce([]);
+                const draftRun = {...runInsert, hook: "onPush" as const, hook_config: "draft"};
+                await hooks.claimRun(draftRun, "agent/x");
+                expect(runsFindMock).toHaveBeenCalledWith({
+                    repo_full_name: "owner_login/repo_name",
+                    name: "namespace1-module1-hook1",
+                    merge_commit_sha: "after_sha",
+                    hook: "onPush",
+                    hook_config: "draft",
+                    branch: "agent/x",
+                });
+                expect(insertMock).toHaveBeenCalledWith({...draftRun, branch: "agent/x"});
             });
 
             it('onPullRequest hooks never call claimRun', async () => {

@@ -112,12 +112,17 @@ export class DirectPush {
 
     /** True when the commit is the merge commit of a merged PR into the branch. Fails closed (true) on API errors. */
     async isPullRequestMerge(octokit: InstanceType<typeof ProbotOctokit>, owner: string, repo: string, sha: string, branch: string): Promise<boolean> {
+        return await this.pullRequestMergeStatus(octokit, owner, repo, sha, branch) ?? true;
+    }
+
+    /** Like isPullRequestMerge, but undefined (logged) when the lookup fails, so callers can tell a failure apart. */
+    async pullRequestMergeStatus(octokit: InstanceType<typeof ProbotOctokit>, owner: string, repo: string, sha: string, branch: string): Promise<boolean | undefined> {
         try {
             const {data} = await octokit.rest.repos.listPullRequestsAssociatedWithCommit({owner, repo, commit_sha: sha});
             return data.some(pr => !!pr.merged_at && pr.merge_commit_sha === sha && pr.base.ref === branch);
         } catch (error) {
             this.log.warn(`Failed to list pull requests for commit ${sha} in ${owner}/${repo}, treating push as a PR merge: ${error}`);
-            return true;
+            return undefined;
         }
     }
 

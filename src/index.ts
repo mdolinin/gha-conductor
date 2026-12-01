@@ -1,10 +1,14 @@
 import {ApplicationFunctionOptions, Context, Probot, ProbotOctokit} from "probot";
-import {GhaHook, GhaLoader} from "./gha_loader.js";
+import {GhaHook, GhaLoader, GhaYamlAnnotation} from "./gha_loader.js";
 import {GhaReply} from "./gha_reply.js";
-import {DispatchContext, Hooks, TriggeredWorkflow} from "./hooks.js";
-import {DirectPush} from "./direct_push.js";
+import {DispatchContext, HookConfig, Hooks, TriggeredWorkflow} from "./hooks.js";
+import {DirectPush, PushChanges} from "./direct_push.js";
+import {OnPush, PushCandidate} from "./on_push.js";
+import {PushReplay} from "./push_replay.js";
+import {couldFire, type PushFacts} from "./push_conditions.js";
 import {GhaChecks, PRCheckAction, PRCheckName} from "./gha_checks.js";
 import type {components as webhooks} from "@octokit/openapi-webhooks-types";
+import {minimatch} from "minimatch";
 import {inspect} from "node:util";
 import {readFileSync} from "node:fs";
 import {resolve} from "node:path";
@@ -65,6 +69,8 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
     const checks = new GhaChecks(app.log);
     const reply = new GhaReply(app.log);
     const directPush = new DirectPush(app.log);
+    const onPush = new OnPush(app.log);
+    const pushReplay = new PushReplay(app.log);
     const configs = new Map<string, any>();
 
     async function getValueFromConfig(context: ConfigContext, repo_full_name: string, key: string, reload: boolean = false): Promise<string> {
@@ -113,16 +119,345 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
                 app.log.error(e, `Failed to load direct push hooks for branch ${pushBranch} in repo ${repoFullName}. No direct push hooks will be triggered`);
             }
         }
+        // onPush hooks always come from the default branch's config. A push to the default branch may only be
+        // authorized by hooks cached before this push, so snapshot them before the reload too.
+        const defaultBranch = context.payload.repository.default_branch;
+        const onPushEligible = pushBranch !== undefined && pusher !== undefined
+            && (context.payload.commits.length > 0 || context.payload.forced);
+        let trustedSnapshot: GhaHook[] = [];
+        let trustedSnapshotFailed = false;
+        if (onPushEligible && pushBranch === defaultBranch) {
+            try {
+                trustedSnapshot = await onPush.findTrustedHooks(repoFullName, defaultBranch);
+            } catch (e) {
+                trustedSnapshotFailed = true;
+                app.log.error(e, `Failed to load onPush hooks for branch ${defaultBranch} in repo ${repoFullName}. No onPush hooks will be triggered`);
+            }
+        }
         // dispatch inputs come from the pre-push state too, so read the extension before a config reload
-        const workflowFileExtension = snapshot.size > 0
+        const workflowFileExtension = snapshot.size > 0 || trustedSnapshot.length > 0
             ? await getValueFromConfig(context, repoFullName, "workflow_file_extension")
             : "";
         await reloadHooksOnPush(context, repoFullName);
-        if (!directPushEligible || snapshot.size === 0) {
+        const lookups = sharedPushLookups(context, repoFullName);
+        // a direct-push failure still propagates, but only after the independent onPush path had its turn
+        let directPushFailure: { error: unknown } | undefined;
+        if (directPushEligible && snapshot.size > 0) {
+            try {
+                await triggerDirectPushHooks(context, repoFullName, pushBranch, pusher, snapshot, workflowFileExtension, lookups);
+            } catch (error) {
+                directPushFailure = {error};
+            }
+        }
+        // onPush candidates are looked up after the direct push dispatch, so its latency is unchanged
+        const onPushCandidates: OnPushCandidates = onPushEligible && !trustedSnapshotFailed
+            ? await findOnPushCandidates(context, repoFullName, pushBranch, defaultBranch, trustedSnapshot)
+            : {candidates: [], draftAnnotations: [], overriddenPaths: new Set()};
+        const onPushWork = onPushCandidates.candidates.length > 0 || onPushCandidates.draftAnnotations.length > 0;
+        if (onPushEligible && !trustedSnapshotFailed && !onPushWork) {
+            app.log.info(`No onPush candidates for push ${context.payload.after} to ${pushBranch} in ${repoFullName}`);
+        }
+        if (onPushEligible && onPushWork) {
+            try {
+                const onPushExtension = pushBranch === defaultBranch
+                    ? workflowFileExtension
+                    : await getValueFromConfig(context, repoFullName, "workflow_file_extension");
+                await triggerOnPushHooks(context, repoFullName, pushBranch, pusher, onPushCandidates, onPushExtension, lookups);
+            } catch (e) {
+                app.log.error(e, `Failed to trigger onPush hooks for push ${context.payload.after} to ${pushBranch} in repo ${repoFullName}`);
+            }
+        }
+        if (directPushFailure) {
+            throw directPushFailure.error;
+        }
+    });
+
+    /** collectChanges and the PR-merge lookup of one push, each run at most once and shared by every push path. */
+    function sharedPushLookups(context: PushContext, repoFullName: string) {
+        const after = context.payload.after;
+        let changes: Promise<PushChanges> | undefined;
+        let firstLookup: Promise<boolean> | undefined;
+        let retriedLookup: Promise<boolean> | undefined;
+        return {
+            changes(owner: string, repo: string): Promise<PushChanges> {
+                changes ??= directPush.collectChanges(context.octokit, owner, repo, context.payload);
+                return changes;
+            },
+            /**
+             * True when the pushed head is a PR merge. With `retry` (a candidate's hooks file changed) a miss is
+             * looked up again, because the commit -> PR lookup lags right after a merge. A retried answer, once
+             * known, is returned to every later caller, so no path can act on the less informed first miss.
+             */
+            async isPullRequestMerge(owner: string, repo: string, branch: string, retry: boolean): Promise<boolean> {
+                firstLookup ??= directPush.isPullRequestMerge(context.octokit, owner, repo, after, branch);
+                if (await firstLookup) {
+                    return true;
+                }
+                if (!retriedLookup && !retry) {
+                    return false;
+                }
+                retriedLookup ??= (async () => {
+                    let prMerge = false;
+                    for (let attempt = 1; attempt <= PR_LOOKUP_RETRIES && !prMerge; attempt++) {
+                        app.log.info(`Push ${after} to ${branch} in ${repoFullName} changes a candidate hooks file; re-checking for a pull request merge (${attempt}/${PR_LOOKUP_RETRIES})`);
+                        await directPush.sleep(PR_LOOKUP_RETRY_DELAY_MS);
+                        prMerge = await directPush.isPullRequestMerge(context.octokit, owner, repo, after, branch);
+                    }
+                    return prMerge;
+                })();
+                return await retriedLookup;
+            },
+        };
+    }
+
+    type PushLookups = ReturnType<typeof sharedPushLookups>;
+
+    /** Dispatch context of a push run: the same PR_* and PUSH_* variables for every push path. */
+    function pushDispatchContext(payload: PushContext["payload"], owner: string, repo: string, branch: string, pusher: string): DispatchContext {
+        const after = payload.after;
+        return {
+            owner,
+            repo,
+            defaultBranch: payload.repository.default_branch,
+            triggerEvent: "push",
+            prNumber: null,
+            branch,
+            headSha: after,
+            mergeCommitSha: after,
+            variables: {
+                PR_HEAD_REF: branch,
+                PR_HEAD_SHA: after,
+                PR_BASE_REF: branch,
+                PR_BASE_SHA: payload.before,
+                PR_MERGE_SHA: after,
+                PR_NUMBER: "",
+                PR_ACTION: "push",
+                PUSH_BEFORE_SHA: payload.before,
+                PUSH_AFTER_SHA: after,
+                PUSH_BRANCH: branch,
+                PUSH_PUSHER: pusher,
+                PUSH_FORCED: String(payload.forced),
+            },
+        };
+    }
+
+    function groupByPrefix(hooksList: GhaHook[]): Map<string, GhaHook[]> {
+        const groups = new Map<string, GhaHook[]>();
+        for (const hook of hooksList) {
+            groups.set(hook.pipeline_unique_prefix, [...(groups.get(hook.pipeline_unique_prefix) ?? []), hook]);
+        }
+        return groups;
+    }
+
+    // the app's own bot login (`<slug>[bot]`), resolved once per process; undefined when it can't be resolved
+    let appBotLogin: Promise<string | undefined> | undefined;
+
+    function getAppBotLogin(): Promise<string | undefined> {
+        appBotLogin ??= (async () => {
+            try {
+                const appOctokit = await app.auth();
+                const {data} = await appOctokit.rest.apps.getAuthenticated();
+                if (data?.slug) {
+                    return `${data.slug}[bot]`;
+                }
+                app.log.error("The app's own login has no slug; onPush pushes by the app itself will not be ignored");
+            } catch (e) {
+                app.log.error(e, "Failed to resolve the app's own login; onPush pushes by the app itself will not be ignored");
+            }
+            return undefined;
+        })();
+        return appBotLogin;
+    }
+
+    interface OnPushCandidates {
+        candidates: PushCandidate[];
+        /** validation failures of the pushed branch's changed hooks files, reported on push-status (draft) */
+        draftAnnotations: GhaYamlAnnotation[];
+        /** hooks files the pushed branch changed relative to the default branch (only used for the PR-merge retry) */
+        overriddenPaths: Set<string>;
+    }
+
+    /**
+     * onPush candidates of a push. Trusted ones come from the default branch: for a push to it, the pre-push
+     * snapshot minus hooks cached at or after this push; for any other branch, its current rows (the push can't
+     * change them). A default branch without rows is loaded first. For any other branch, the onPush hooks of its
+     * own changed hooks files are added as drafts of that branch; they never remove a trusted hook. Never throws:
+     * on error it logs and returns no candidates.
+     */
+    async function findOnPushCandidates(context: PushContext, repoFullName: string, branch: string, defaultBranch: string,
+                                        trustedSnapshot: GhaHook[]): Promise<OnPushCandidates> {
+        const payload = context.payload;
+        const none: OnPushCandidates = {candidates: [], draftAnnotations: [], overriddenPaths: new Set()};
+        const pusher = payload.sender?.login ?? "";
+        // drop hooks that can't fire for this branch and pusher before any GitHub call is spent on them
+        const mayFire = (hooksList: GhaHook[]) => hooksList.filter(hook =>
+            hook.push_trigger_conditions !== undefined && couldFire(hook.push_trigger_conditions, branch, pusher));
+        try {
+            if (!await onPush.hasHooksForBranch(repoFullName, defaultBranch)) {
+                // for a push to the default branch the snapshot is empty, so this only serves later pushes
+                await loadDefaultBranchOnDemand(context, repoFullName, defaultBranch,
+                    branch === defaultBranch ? payload.after : undefined);
+            }
+            if (branch === defaultBranch) {
+                const owner = payload.repository.owner?.login;
+                const possible = mayFire(trustedSnapshot);
+                if (possible.length === 0 || !owner) {
+                    return none;
+                }
+                const kept = await directPush.dropNewerThanBefore(context.octokit, owner, payload.repository.name,
+                    groupByPrefix(possible), payload.before, payload.after);
+                // a push to the default branch never uses drafts
+                return {...none, candidates: [...kept.values()].flat().map(hook => ({hook, config: "trusted" as const}))};
+            }
+            const trusted = mayFire(await onPush.findTrustedHooks(repoFullName, defaultBranch));
+            const owner = payload.repository.owner?.login;
+            if (!owner) {
+                return {...none, candidates: trusted.map(hook => ({hook, config: "trusted" as const}))};
+            }
+            const trustedCandidates = trusted.map(hook => ({hook, config: "trusted" as const}));
+            // drafts are optional: a failure while building them never costs the push its trusted hooks
+            let draftCandidates: Awaited<ReturnType<OnPush["buildDraftCandidates"]>>;
+            try {
+                const hooksFileName = await getHooksFileNameFromConfig(context, repoFullName);
+                draftCandidates = await onPush.buildDraftCandidates(context.octokit, owner,
+                    payload.repository.name, defaultBranch, branch, payload.after, hooksFileName, ghaLoader);
+            } catch (e) {
+                app.log.warn(e, `Failed to build draft onPush hooks for push ${payload.after} to ${branch} in repo ${repoFullName}. Only trusted onPush hooks will be evaluated`);
+                return {...none, candidates: trustedCandidates};
+            }
+            const {drafts, overriddenPaths, annotations} = draftCandidates;
+            // a branch never removes trusted hooks: the default branch's version of every hook always runs,
+            // and the branch's edited hooks run in addition as drafts
+            return {
+                candidates: [
+                    ...trustedCandidates,
+                    ...mayFire(drafts).map(hook => ({hook, config: "draft" as const})),
+                ],
+                draftAnnotations: annotations,
+                overriddenPaths,
+            };
+        } catch (e) {
+            app.log.error(e, `Failed to find onPush hooks for push ${payload.after} to ${branch} in repo ${repoFullName}. No onPush hooks will be triggered`);
+            return none;
+        }
+    }
+
+    /**
+     * Default branches whose on-demand load found no hooks, keyed by repo and branch, with the head sha that was
+     * loaded. A repo without hooks would otherwise clone its default branch on every push. Pushes to the default
+     * branch pass their own head, so a moved head is loaded again.
+     */
+    const emptyDefaultBranchLoads = new Map<string, string>();
+
+    async function loadDefaultBranchOnDemand(context: PushContext, repoFullName: string, defaultBranch: string,
+                                             knownHeadSha: string | undefined) {
+        const key = `${repoFullName}\u0000${defaultBranch}`;
+        const cachedSha = emptyDefaultBranchLoads.get(key);
+        if (cachedSha !== undefined && (knownHeadSha === undefined || knownHeadSha === cachedSha)) {
+            app.log.debug(`Default branch ${defaultBranch} of ${repoFullName} had no hooks at ${cachedSha}; not loading it again`);
             return;
         }
-        await triggerDirectPushHooks(context, repoFullName, pushBranch, pusher, snapshot, workflowFileExtension);
-    });
+        let headSha = knownHeadSha;
+        const owner = context.payload.repository.owner?.login;
+        if (headSha === undefined && owner) {
+            try {
+                const {data} = await context.octokit.rest.repos.getBranch({owner, repo: context.payload.repository.name, branch: defaultBranch});
+                headSha = data.commit.sha;
+            } catch (e) {
+                app.log.warn(e, `Failed to get the head of default branch ${defaultBranch} in ${repoFullName}; loading it without caching the result`);
+            }
+        }
+        const hooksFileName = await getHooksFileNameFromConfig(context, repoFullName);
+        await ghaLoader.loadAllGhaYamlForBranchIfNew(context.octokit, repoFullName, defaultBranch, hooksFileName);
+        app.log.info(`Loaded gha hooks of default branch ${defaultBranch} in repo ${repoFullName} for onPush hooks`);
+        if (headSha !== undefined && !await onPush.hasHooksForBranch(repoFullName, defaultBranch)) {
+            emptyDefaultBranchLoads.set(key, headSha);
+        } else {
+            emptyDefaultBranchLoads.delete(key);
+        }
+    }
+
+    async function triggerOnPushHooks(context: PushContext, repoFullName: string, branch: string, pusher: string,
+                                      {candidates, draftAnnotations, overriddenPaths}: OnPushCandidates, workflowFileExtension: string, lookups: PushLookups) {
+        const payload = context.payload;
+        const owner = payload.repository.owner?.login;
+        if (!owner) {
+            app.log.warn(`Push payload for ${repoFullName} has no repository owner. No onPush hooks will be triggered`);
+            return;
+        }
+        const repo = payload.repository.name;
+        const after = payload.after;
+        // loop guard: a push made by this app never triggers onPush hooks
+        if (pusher === await getAppBotLogin()) {
+            app.log.info(`Push ${after} to ${branch} in ${repoFullName} was made by the app itself. No onPush hooks will be triggered`);
+            return;
+        }
+        const {files, messages} = await lookups.changes(owner, repo);
+        // a removed or invalid hooks file leaves no candidate behind, but its change still makes the PR lookup lag
+        const hookFilesChanged = directPush.touchesHookFiles(groupByPrefix(candidates.map(c => c.hook)), files)
+            || files.some(file => overriddenPaths.has(file));
+        if (await lookups.isPullRequestMerge(owner, repo, branch, hookFilesChanged)) {
+            app.log.info(`Push ${after} to ${branch} in ${repoFullName} is a pull request merge. No onPush hooks will be triggered`);
+            return;
+        }
+        const facts: PushFacts = {branch, pusher, files, messages};
+        const target = {number: null, head: {sha: after}, base: {repo: {name: repo, owner: {login: owner}}}};
+        const ctx = pushDispatchContext(payload, owner, repo, branch, pusher);
+        await dispatchOnPushHooks(context.octokit, repoFullName, target, ctx, "trusted",
+            candidates.filter(c => c.config === "trusted"), facts, workflowFileExtension);
+        if (draftAnnotations.length > 0) {
+            // invalid hooks files on the branch: report them on the draft check; no draft runs for this push
+            const check = await checks.createPRCheck(context.octokit, target, "onPush", after, "push", "draft",
+                "Invalid hooks files on this branch; no draft hooks ran for this push.");
+            if (check.checkRunId === 0) {
+                app.log.warn(`Failed to create ${check.checkName} check for push ${after} to ${branch} in repo ${repoFullName}`);
+                return;
+            }
+            await checks.updatePRCheckWithAnnotations(context.octokit, target, check, draftAnnotations);
+            return;
+        }
+        await dispatchOnPushHooks(context.octokit, repoFullName, target, ctx, "draft",
+            candidates.filter(c => c.config === "draft"), facts, workflowFileExtension);
+    }
+
+    /** Evaluates one config's candidates; fired hooks get one check (reasons in output.text) and are dispatched. */
+    async function dispatchOnPushHooks(octokit: InstanceType<typeof ProbotOctokit>, repoFullName: string,
+                                       target: Parameters<GhaChecks["createPRCheck"]>[1], ctx: DispatchContext,
+                                       config: HookConfig, candidates: PushCandidate[], facts: PushFacts, workflowFileExtension: string) {
+        if (candidates.length === 0) {
+            return;
+        }
+        const after = ctx.headSha;
+        const evaluation = onPush.evaluate(candidates, facts);
+        const reasons = onPush.formatReasons(evaluation, config);
+        if (evaluation.fired.length === 0) {
+            app.log.info(`No ${config} onPush hooks matched push ${after} to ${facts.branch} in ${repoFullName}:\n${reasons}`);
+            return;
+        }
+        // a redelivered push whose fired hooks were all claimed already must not add a second (green) check
+        const firedPrefixes = [...new Set(evaluation.fired.map(({candidate}) => candidate.hook.pipeline_unique_prefix))];
+        let allClaimed = false;
+        try {
+            allClaimed = await onPush.allClaimed(repoFullName, facts.branch, after, config, firedPrefixes);
+        } catch (e) {
+            // not fatal: claimRun still dedupes every run
+            app.log.warn(e, `Failed to look up claimed ${config} onPush runs for push ${after} to ${facts.branch} in repo ${repoFullName}`);
+        }
+        if (allClaimed) {
+            app.log.info(`All ${config} onPush hooks fired by push ${after} to ${facts.branch} in ${repoFullName} were already triggered by an earlier delivery; no new check`);
+            return;
+        }
+        const check = await checks.createPRCheck(octokit, target, "onPush", after, "push", config, reasons);
+        if (check.checkRunId === 0) {
+            app.log.warn(`Failed to create ${check.checkName} check for push ${after} to ${facts.branch} in repo ${repoFullName}`);
+            return;
+        }
+        const firedHooks = new Set(evaluation.fired.map(({candidate}) => candidate.hook));
+        const triggeredWorkflows = await hooks.runWorkflowForContext(octokit, {...ctx, hookConfig: config}, firedHooks,
+            check.checkRunId, undefined, workflowFileExtension);
+        await reportTriggeredWorkflows(octokit, target, check, "onPush", after, triggeredWorkflows,
+            "Already triggered by an earlier delivery of this push.");
+    }
 
     async function reloadHooksOnPush(context: PushContext, repoFullName: string) {
         const changedFiles = context.payload.commits.flatMap((commit) => [...(commit.added ?? []), ...(commit.modified ?? []), ...(commit.removed ?? [])]);
@@ -171,7 +506,7 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
         }
     }
 
-    async function triggerDirectPushHooks(context: PushContext, repoFullName: string, branch: string, pusher: string, snapshot: Map<string, GhaHook[]>, workflowFileExtension: string) {
+    async function triggerDirectPushHooks(context: PushContext, repoFullName: string, branch: string, pusher: string, snapshot: Map<string, GhaHook[]>, workflowFileExtension: string, lookups: PushLookups) {
         const payload = context.payload;
         const owner = payload.repository.owner?.login;
         if (!owner) {
@@ -186,17 +521,10 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
             return;
         }
         // changes are collected before the PR lookup: whether a candidate's hooks file changed decides the retries
-        const {files, messages} = await directPush.collectChanges(context.octokit, owner, repo, payload);
-        let prMerge = await directPush.isPullRequestMerge(context.octokit, owner, repo, after, branch);
-        if (!prMerge && directPush.touchesHookFiles(snapshot, files)) {
-            // A self-merged PR that changes a hooks file must not be dispatched here with the old params (dedupe
-            // would then block the PR path). The commit -> PR lookup lags right after a merge, so look again.
-            for (let attempt = 1; attempt <= PR_LOOKUP_RETRIES && !prMerge; attempt++) {
-                app.log.info(`Push ${after} to ${branch} in ${repoFullName} changes a direct push hooks file; re-checking for a pull request merge (${attempt}/${PR_LOOKUP_RETRIES})`);
-                await directPush.sleep(PR_LOOKUP_RETRY_DELAY_MS);
-                prMerge = await directPush.isPullRequestMerge(context.octokit, owner, repo, after, branch);
-            }
-        }
+        const {files, messages} = await lookups.changes(owner, repo);
+        // A self-merged PR that changes a hooks file must not be dispatched here with the old params (dedupe
+        // would then block the PR path), so the lookup is retried when a candidate's hooks file changed.
+        const prMerge = await lookups.isPullRequestMerge(owner, repo, branch, directPush.touchesHookFiles(snapshot, files));
         if (prMerge) {
             app.log.info(`Push ${after} to ${branch} in ${repoFullName} is a pull request merge. No direct push hooks will be triggered`);
             return;
@@ -212,30 +540,7 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
             app.log.warn(`Failed to create ${PRCheckName.PushStatus} check for push ${after} to ${branch} in repo ${repoFullName}`);
             return;
         }
-        const ctx: DispatchContext = {
-            owner,
-            repo,
-            defaultBranch: payload.repository.default_branch,
-            triggerEvent: "push",
-            prNumber: null,
-            branch,
-            headSha: after,
-            mergeCommitSha: after,
-            variables: {
-                PR_HEAD_REF: branch,
-                PR_HEAD_SHA: after,
-                PR_BASE_REF: branch,
-                PR_BASE_SHA: payload.before,
-                PR_MERGE_SHA: after,
-                PR_NUMBER: "",
-                PR_ACTION: "push",
-                PUSH_BEFORE_SHA: payload.before,
-                PUSH_AFTER_SHA: after,
-                PUSH_BRANCH: branch,
-                PUSH_PUSHER: pusher,
-                PUSH_FORCED: String(payload.forced),
-            },
-        };
+        const ctx = pushDispatchContext(payload, owner, repo, branch, pusher);
         const triggeredWorkflows = await hooks.runWorkflowForContext(context.octokit, ctx, triggeredHooks, pushCheck.checkRunId, undefined, workflowFileExtension);
         await reportTriggeredWorkflows(context.octokit, target, pushCheck, "onBranchMerge", after, triggeredWorkflows,
             "Already triggered by the pull request merge; see pr-merge.");
@@ -306,6 +611,22 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
             }
         }
         return {mergeable, merge_commit_sha};
+    }
+
+    /** Informational onpush-replay check for onPush hooks changed in a PR that target its base branch. Never throws. */
+    async function replayChangedOnPushHooks(octokit: InstanceType<typeof ProbotOctokit>, owner: string, repo: string,
+                                            baseBranch: string, headSha: string, changedHooks: GhaHook[]): Promise<void> {
+        try {
+            const matching = changedHooks.filter(h => h.hook === "onPush"
+                && h.push_trigger_conditions?.branchMatchesAny.some(p => minimatch(baseBranch, p, {dot: true})));
+            if (matching.length === 0) {
+                return;
+            }
+            const summary = await pushReplay.replay(octokit, owner, repo, baseBranch, matching);
+            await pushReplay.createCheck(octokit, owner, repo, headSha, summary);
+        } catch (error) {
+            app.log.error(error, `onPush replay failed for ${owner}/${repo}@${headSha}`);
+        }
     }
 
     app.on(["pull_request.opened", "pull_request.synchronize", "pull_request.closed", "pull_request.edited"], async (context) => {
@@ -395,6 +716,10 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
             const triggeredWorkflows = await hooks.runWorkflow(context.octokit, pr, context.payload.action, triggeredHooks, merge_commit_sha, prCheck.checkRunId, undefined, workflowFileExtension);
             await reportTriggeredWorkflows(context.octokit, pr, prCheck, hookType, merge_commit_sha, triggeredWorkflows,
                 "Already triggered by a direct push of this commit; see push-status.");
+            // Last, so the slower replay never delays dispatch or the pr-status update.
+            if (context.payload.action === "opened" || context.payload.action === "synchronize") {
+                await replayChangedOnPushHooks(context.octokit, owner, repo, baseBranch, pr.head.sha, hooksChangedInPR.hooks);
+            }
         } else {
             app.log.info("No files changed in PR. No hooks will be triggered");
         }

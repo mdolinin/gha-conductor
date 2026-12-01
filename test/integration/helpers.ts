@@ -51,3 +51,26 @@ export const DIRECT_PUSH = `      directPush:
         commitMessageContainsAny:
           - "bump image"
 `;
+
+export const ON_PUSH_YAML = `
+moduleName: example-app
+teamNamespace: platform
+
+onPush:
+  - name: on-push
+    pipelineRef:
+      name: deploy
+    pipelineRunValues:
+      params:
+        COMMAND: make deploy
+    triggerConditions:
+      branchMatchesAny:
+        - main
+      fileChangesMatchAny:
+        - "./src/**"
+      anyOf:
+        - pusherIsAny:
+            - release-bot
+        - commitMessageContainsAny:
+            - "bump image"
+`;

@@ -70,6 +70,39 @@
                         ]
                     }
                 }
+            ],
+            "onPush": [
+                {
+                    "name": "deploy",
+                    "pipelineRef": {
+                        "name": "common-job"
+                    },
+                    "pipelineRunValues": {
+                        "params": {
+                            "COMMAND": "make deploy"
+                        }
+                    },
+                    "triggerConditions": {
+                        "branchMatchesAny": [
+                            "main"
+                        ],
+                        "anyOf": [
+                            {
+                                "commitMessageContainsAny": [
+                                    "[deploy example-app]"
+                                ],
+                                "fileChangesMatchAny": [
+                                    "apps/example-app/**"
+                                ]
+                            },
+                            {
+                                "pusherIsAny": [
+                                    "release-bot"
+                                ]
+                            }
+                        ]
+                    }
+                }
             ]
         }
     ],
@@ -608,6 +641,424 @@
                                     }
                                 },
                                 "additionalProperties": true
+                            }
+                        },
+                        "additionalProperties": true
+                    }
+                ]
+            }
+        },
+        "onPush": {
+            "$id": "#/properties/onPush",
+            "type": "array",
+            "title": "The onPush schema",
+            "description": "Workflow to run on a push to a branch",
+            "default": [],
+            "examples": [
+                [
+                    {
+                        "name": "deploy",
+                        "pipelineRef": {
+                            "name": "common-job"
+                        },
+                        "pipelineRunValues": {
+                            "params": {
+                                "COMMAND": "make deploy"
+                            }
+                        },
+                        "triggerConditions": {
+                            "branchMatchesAny": [
+                                "main"
+                            ],
+                            "anyOf": [
+                                {
+                                    "commitMessageContainsAny": [
+                                        "[deploy example-app]"
+                                    ],
+                                    "fileChangesMatchAny": [
+                                        "apps/example-app/**"
+                                    ]
+                                },
+                                {
+                                    "pusherIsAny": [
+                                        "release-bot"
+                                    ]
+                                }
+                            ]
+                        }
+                    }
+                ]
+            ],
+            "items": {
+                "$id": "#/properties/onPush/items",
+                "anyOf": [
+                    {
+                        "$id": "#/properties/onPush/items/anyOf/0",
+                        "type": "object",
+                        "title": "On push hook schema",
+                        "description": "Workflow to run on a push to a branch",
+                        "default": {},
+                        "examples": [
+                            {
+                                "name": "deploy",
+                                "pipelineRef": {
+                                    "name": "common-job"
+                                },
+                                "pipelineRunValues": {
+                                    "params": {
+                                        "COMMAND": "make deploy"
+                                    }
+                                },
+                                "triggerConditions": {
+                                    "branchMatchesAny": [
+                                        "main"
+                                    ],
+                                    "anyOf": [
+                                        {
+                                            "commitMessageContainsAny": [
+                                                "[deploy example-app]"
+                                            ],
+                                            "fileChangesMatchAny": [
+                                                "apps/example-app/**"
+                                            ]
+                                        },
+                                        {
+                                            "pusherIsAny": [
+                                                "release-bot"
+                                            ]
+                                        }
+                                    ]
+                                }
+                            }
+                        ],
+                        "required": [
+                            "name",
+                            "pipelineRef",
+                            "pipelineRunValues",
+                            "triggerConditions"
+                        ],
+                        "properties": {
+                            "name": {
+                                "$id": "#/properties/onPush/items/anyOf/0/properties/name",
+                                "type": "string",
+                                "title": "Hook name schema",
+                                "description": "name of the hook, must be unique in the .gha.yaml file",
+                                "default": "",
+                                "examples": [
+                                    "release"
+                                ]
+                            },
+                            "pipelineRef": {
+                                "$id": "#/properties/onPush/items/anyOf/0/properties/pipelineRef",
+                                "type": "object",
+                                "title": "The pipelineRef schema",
+                                "description": "Reference to the GHA workflow to run",
+                                "default": {},
+                                "examples": [
+                                    {
+                                        "name": "generic-job"
+                                    }
+                                ],
+                                "required": [
+                                    "name"
+                                ],
+                                "properties": {
+                                    "name": {
+                                        "$id": "#/properties/onPush/items/anyOf/0/properties/pipelineRef/properties/name",
+                                        "type": "string",
+                                        "title": "GHA workflow name schema",
+                                        "description": "GHA workflow name to run, w/o file extension",
+                                        "default": "",
+                                        "examples": [
+                                            "generic-job"
+                                        ]
+                                    },
+                                    "ref": {
+                                        "$id": "#/properties/onPush/items/anyOf/0/properties/pipelineRef/properties/ref",
+                                        "type": "string",
+                                        "title": "The ref schema",
+                                        "description": "branch name for GHA workflow if different from default",
+                                        "default": "",
+                                        "examples": [
+                                            "master",
+                                            "main"
+                                        ]
+                                    }
+                                },
+                                "additionalProperties": true
+                            },
+                            "pipelineRunValues": {
+                                "$id": "#/properties/onPush/items/anyOf/0/properties/pipelineRunValues",
+                                "type": "object",
+                                "title": "The pipelineRunValues schema",
+                                "description": "Values to pass to the GHA workflow",
+                                "default": {},
+                                "examples": [
+                                    {
+                                        "params": {
+                                            "COMMAND": "make release"
+                                        }
+                                    }
+                                ],
+                                "required": [
+                                    "params"
+                                ],
+                                "properties": {
+                                    "params": {
+                                        "$id": "#/properties/onPush/items/anyOf/0/properties/pipelineRunValues/properties/params",
+                                        "type": "object",
+                                        "title": "The params schema",
+                                        "description": "Parameters to pass to the GHA workflow",
+                                        "default": {},
+                                        "examples": [
+                                            {
+                                                "COMMAND": "make release"
+                                            }
+                                        ],
+                                        "additionalProperties": true
+                                    }
+                                },
+                                "additionalProperties": true
+                            },
+                            "triggerConditions": {
+                                "$id": "#/properties/onPush/items/anyOf/0/properties/triggerConditions",
+                                "type": "object",
+                                "title": "On push trigger conditions schema",
+                                "description": "Conditions to trigger the GHA workflow on a push. branchMatchesAny is required; at least one pusherIsAny or commitMessageContainsAny must be present, at the top level or in every anyOf entry.",
+                                "default": {},
+                                "examples": [
+                                    {
+                                        "branchMatchesAny": [
+                                            "main"
+                                        ],
+                                        "anyOf": [
+                                            {
+                                                "commitMessageContainsAny": [
+                                                    "[deploy example-app]"
+                                                ],
+                                                "fileChangesMatchAny": [
+                                                    "apps/example-app/**"
+                                                ]
+                                            },
+                                            {
+                                                "pusherIsAny": [
+                                                    "release-bot"
+                                                ]
+                                            }
+                                        ]
+                                    }
+                                ],
+                                "required": [
+                                    "branchMatchesAny"
+                                ],
+                                "additionalProperties": false,
+                                "properties": {
+                                    "branchMatchesAny": {
+                                        "$id": "#/properties/onPush/items/anyOf/0/properties/triggerConditions/properties/branchMatchesAny",
+                                        "type": "array",
+                                        "title": "The branchMatchesAny schema",
+                                        "description": "Globs; matches when the pushed branch matches any of them.",
+                                        "default": [],
+                                        "examples": [
+                                            [
+                                                "main"
+                                            ]
+                                        ],
+                                        "minItems": 1,
+                                        "items": {
+                                            "type": "string",
+                                            "minLength": 3
+                                        }
+                                    },
+                                    "fileChangesMatchAny": {
+                                        "$id": "#/properties/onPush/items/anyOf/0/properties/triggerConditions/properties/fileChangesMatchAny",
+                                        "type": "array",
+                                        "title": "The fileChangesMatchAny schema",
+                                        "description": "Globs; matches when any file changed by the push matches any of them.",
+                                        "default": [],
+                                        "examples": [
+                                            [
+                                                "apps/example-app/**"
+                                            ]
+                                        ],
+                                        "minItems": 1,
+                                        "items": {
+                                            "type": "string",
+                                            "minLength": 3
+                                        }
+                                    },
+                                    "commitMessageContainsAny": {
+                                        "$id": "#/properties/onPush/items/anyOf/0/properties/triggerConditions/properties/commitMessageContainsAny",
+                                        "type": "array",
+                                        "title": "The commitMessageContainsAny schema",
+                                        "description": "Case-sensitive substrings; matches when any commit message in the push contains any of them.",
+                                        "default": [],
+                                        "examples": [
+                                            [
+                                                "[deploy example-app]"
+                                            ]
+                                        ],
+                                        "minItems": 1,
+                                        "items": {
+                                            "type": "string",
+                                            "minLength": 3
+                                        }
+                                    },
+                                    "pusherIsAny": {
+                                        "$id": "#/properties/onPush/items/anyOf/0/properties/triggerConditions/properties/pusherIsAny",
+                                        "type": "array",
+                                        "title": "The pusherIsAny schema",
+                                        "description": "Exact, case-sensitive logins; matches when the push sender is any of them.",
+                                        "default": [],
+                                        "examples": [
+                                            [
+                                                "release-bot"
+                                            ]
+                                        ],
+                                        "minItems": 1,
+                                        "items": {
+                                            "type": "string",
+                                            "minLength": 3
+                                        }
+                                    },
+                                    "anyOf": {
+                                        "$id": "#/properties/onPush/items/anyOf/0/properties/triggerConditions/properties/anyOf",
+                                        "type": "array",
+                                        "title": "The anyOf schema",
+                                        "description": "OR of AND groups: the push matches when every condition in at least one entry matches.",
+                                        "default": [],
+                                        "examples": [
+                                            [
+                                                {
+                                                    "commitMessageContainsAny": [
+                                                        "[deploy example-app]"
+                                                    ],
+                                                    "fileChangesMatchAny": [
+                                                        "apps/example-app/**"
+                                                    ]
+                                                },
+                                                {
+                                                    "pusherIsAny": [
+                                                        "release-bot"
+                                                    ]
+                                                }
+                                            ]
+                                        ],
+                                        "minItems": 1,
+                                        "items": {
+                                            "$id": "#/properties/onPush/items/anyOf/0/properties/triggerConditions/properties/anyOf/items",
+                                            "type": "object",
+                                            "title": "On push anyOf entry schema",
+                                            "description": "A group of conditions that must all match.",
+                                            "default": {},
+                                            "examples": [
+                                                {
+                                                    "commitMessageContainsAny": [
+                                                        "[deploy example-app]"
+                                                    ],
+                                                    "fileChangesMatchAny": [
+                                                        "apps/example-app/**"
+                                                    ]
+                                                }
+                                            ],
+                                            "minProperties": 1,
+                                            "additionalProperties": false,
+                                            "properties": {
+                                                "fileChangesMatchAny": {
+                                                    "$id": "#/properties/onPush/items/anyOf/0/properties/triggerConditions/properties/anyOf/items/properties/fileChangesMatchAny",
+                                                    "type": "array",
+                                                    "title": "The fileChangesMatchAny schema",
+                                                    "description": "Globs; matches when any file changed by the push matches any of them.",
+                                                    "default": [],
+                                                    "examples": [
+                                                        [
+                                                            "apps/example-app/**"
+                                                        ]
+                                                    ],
+                                                    "minItems": 1,
+                                                    "items": {
+                                                        "type": "string",
+                                                        "minLength": 3
+                                                    }
+                                                },
+                                                "commitMessageContainsAny": {
+                                                    "$id": "#/properties/onPush/items/anyOf/0/properties/triggerConditions/properties/anyOf/items/properties/commitMessageContainsAny",
+                                                    "type": "array",
+                                                    "title": "The commitMessageContainsAny schema",
+                                                    "description": "Case-sensitive substrings; matches when any commit message in the push contains any of them.",
+                                                    "default": [],
+                                                    "examples": [
+                                                        [
+                                                            "[deploy example-app]"
+                                                        ]
+                                                    ],
+                                                    "minItems": 1,
+                                                    "items": {
+                                                        "type": "string",
+                                                        "minLength": 3
+                                                    }
+                                                },
+                                                "pusherIsAny": {
+                                                    "$id": "#/properties/onPush/items/anyOf/0/properties/triggerConditions/properties/anyOf/items/properties/pusherIsAny",
+                                                    "type": "array",
+                                                    "title": "The pusherIsAny schema",
+                                                    "description": "Exact, case-sensitive logins; matches when the push sender is any of them.",
+                                                    "default": [],
+                                                    "examples": [
+                                                        [
+                                                            "release-bot"
+                                                        ]
+                                                    ],
+                                                    "minItems": 1,
+                                                    "items": {
+                                                        "type": "string",
+                                                        "minLength": 3
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                },
+                                "anyOf": [
+                                    {
+                                        "type": "object",
+                                        "required": [
+                                            "pusherIsAny"
+                                        ]
+                                    },
+                                    {
+                                        "type": "object",
+                                        "required": [
+                                            "commitMessageContainsAny"
+                                        ]
+                                    },
+                                    {
+                                        "required": [
+                                            "anyOf"
+                                        ],
+                                        "properties": {
+                                            "anyOf": {
+                                                "type": "array",
+                                                "items": {
+                                                    "anyOf": [
+                                                        {
+                                                            "type": "object",
+                                                            "required": [
+                                                                "pusherIsAny"
+                                                            ]
+                                                        },
+                                                        {
+                                                            "type": "object",
+                                                            "required": [
+                                                                "commitMessageContainsAny"
+                                                            ]
+                                                        }
+                                                    ]
+                                                }
+                                            }
+                                        }
+                                    }
+                                ]
                             }
                         },
                         "additionalProperties": true

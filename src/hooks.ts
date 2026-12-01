@@ -32,6 +32,17 @@ export interface TriggeredWorkflow {
     deduped?: boolean
 }
 
+/**
+ * A run row marked failed with no bound workflow run comes from a failed dispatch and can never be re-run, so it
+ * never blocks a retry. Unbound rows with no status (204 dispatch) still count as claimed.
+ */
+export function isFailedUnboundRun(r: { status?: string | null, conclusion?: string | null, workflow_run_id?: unknown }): boolean {
+    return r.status === "completed" && r.conclusion === "failure" && r.workflow_run_id == null;
+}
+
+/** Where an onPush hook's config came from: the default branch (`trusted`) or the pushed branch's own unmerged files (`draft`). */
+export type HookConfig = "trusted" | "draft";
+
 export interface DispatchContext {
     owner: string;
     repo: string;
@@ -45,6 +56,8 @@ export interface DispatchContext {
     mergeCommitSha: string;
     /** common SERIALIZED_VARIABLES */
     variables: Record<string, string | number>;
+    /** config source of onPush hooks, default "trusted"; draft runs always dispatch on `branch` */
+    hookConfig?: HookConfig;
 }
 
 /**
@@ -87,6 +100,7 @@ export function mapToHook(hook: GhaHooks): GhaHook {
         file_changes_matcher: hook.file_changes_matcher,
         slash_command: hook.slash_command ? hook.slash_command : undefined,
         hook: hook.hook,
+        push_trigger_conditions: hook.push_trigger_conditions ?? undefined,
         ...optionalList("direct_push_pushers", hook.direct_push_pushers),
         ...optionalList("direct_push_message_matchers", hook.direct_push_message_matchers),
     };
@@ -234,28 +248,42 @@ export class Hooks {
         const prNumber = ctx.prNumber;
         const headSha = ctx.headSha;
         const merge_commit_sha = ctx.mergeCommitSha;
+        const hookConfig: HookConfig = ctx.hookConfig ?? "trusted";
         const triggerLabel = prNumber !== null ? `PR#${prNumber}` : `push ${headSha}`;
         const triggeredPipelines: TriggeredWorkflow[] = [];
         for (const hook of triggeredHooks) {
             const owner = ctx.owner;
             const repo = ctx.repo;
             const repoFullName = `${owner}/${repo}`;
-            const pipeline_ref = hook.pipeline_ref ? hook.pipeline_ref : ctx.defaultBranch;
+            const isPushHook = hook.hook === "onPush";
+            // only onPush hooks have a config source; every other hook is always recorded and claimed as trusted
+            const runHookConfig: HookConfig = isPushHook ? hookConfig : "trusted";
+            // a draft hook comes from the pushed branch: it must never run its workflow from another ref
+            const pipeline_ref = runHookConfig === "draft"
+                ? ctx.branch
+                : (hook.pipeline_ref ? hook.pipeline_ref : ctx.defaultBranch);
             const workflow_id = `${hook.pipeline_name}${workflowFileExtension}`;
             const pipelineUniquePrefix = hook.pipeline_unique_prefix;
             const pipeline_name = `${pipelineUniquePrefix}-${headSha}`;
             let sharedParams = hook.shared_params;
             let pipelineParams = hook.pipeline_params;
-            // only merge runs can race with push runs, so only they get the concurrency variables
+            // only merge and push runs can race each other, so only they get the concurrency variables;
+            // draft runs get their own group so they never cancel or queue behind trusted runs
             const common_serialized_variables: Record<string, string | number> = {
                 ...ctx.variables,
-                ...(hook.hook === "onBranchMerge" ? {
+                ...(hook.hook === "onBranchMerge" || isPushHook ? {
                     TRIGGER_EVENT: ctx.triggerEvent,
-                    CONCURRENCY_KEY: `${pipelineUniquePrefix}-${ctx.branch}`,
+                    CONCURRENCY_KEY: `${pipelineUniquePrefix}-${ctx.branch}${runHookConfig === "draft" ? "-draft" : ""}`,
                 } : {}),
+                ...(isPushHook ? {HOOK_CONFIG: runHookConfig} : {}),
             };
-            // merge all shared and pipeline params and common_serialized_variables
-            let serialized_variables = {
+            // merge all shared and pipeline params and common_serialized_variables. onPush params come from
+            // config a branch may control (drafts), so for onPush runs the app-set variables always win.
+            let serialized_variables = isPushHook ? {
+                ...sharedParams,
+                ...pipelineParams,
+                ...common_serialized_variables
+            } : {
                 ...common_serialized_variables,
                 ...sharedParams,
                 ...pipelineParams
@@ -274,7 +302,7 @@ export class Hooks {
                 });
                 if (resp.data.state !== "active") {
                     this.log.warn(`Workflow ${workflow_id} is not active in repo ${owner}/${repo}`);
-                    await this.createNewRun(pipelineUniquePrefix, headSha, merge_commit_sha, pipeline_name, inputs, prNumber, prCheckId, hook.hook, repoFullName, true, ctx.triggerEvent);
+                    await this.createNewRun(pipelineUniquePrefix, headSha, merge_commit_sha, pipeline_name, inputs, prNumber, prCheckId, hook.hook, repoFullName, true, ctx.triggerEvent, runHookConfig);
                     triggeredPipelines.push({
                         name: pipeline_name,
                         inputs: inputs,
@@ -300,7 +328,7 @@ export class Hooks {
                         // check if PIPELINE_NAME and SERIALIZED_VARIABLES are required
                         if (!workflowInputsMap.has("PIPELINE_NAME") || !workflowInputsMap.has("SERIALIZED_VARIABLES")) {
                             this.log.warn(`Workflow ${workflow_id} does not have required inputs PIPELINE_NAME and SERIALIZED_VARIABLES`);
-                            await this.createNewRun(pipelineUniquePrefix, headSha, merge_commit_sha, pipeline_name, inputs, prNumber, prCheckId, hook.hook, repoFullName, true, ctx.triggerEvent);
+                            await this.createNewRun(pipelineUniquePrefix, headSha, merge_commit_sha, pipeline_name, inputs, prNumber, prCheckId, hook.hook, repoFullName, true, ctx.triggerEvent, runHookConfig);
                             triggeredPipelines.push({
                                 name: pipeline_name,
                                 inputs: inputs,
@@ -317,7 +345,7 @@ export class Hooks {
                                 if (serialized_variables[key] === undefined) {
                                     if (!value.default) {
                                         this.log.warn(`Workflow ${workflow_id} requires input ${key} which is missing in SERIALIZED_VARIABLES and has no default value`);
-                                        await this.createNewRun(pipelineUniquePrefix, headSha, merge_commit_sha, pipeline_name, inputs, prNumber, prCheckId, hook.hook, repoFullName, true, ctx.triggerEvent);
+                                        await this.createNewRun(pipelineUniquePrefix, headSha, merge_commit_sha, pipeline_name, inputs, prNumber, prCheckId, hook.hook, repoFullName, true, ctx.triggerEvent, runHookConfig);
                                         triggeredPipelines.push({
                                             name: pipeline_name,
                                             inputs: inputs,
@@ -333,7 +361,7 @@ export class Hooks {
                         }
                     } else {
                         this.log.warn(`Failed to get workflow ${workflow_id} content in repo ${owner}/${repo}`);
-                        await this.createNewRun(pipelineUniquePrefix, headSha, merge_commit_sha, pipeline_name, inputs, prNumber, prCheckId, hook.hook, repoFullName, true, ctx.triggerEvent);
+                        await this.createNewRun(pipelineUniquePrefix, headSha, merge_commit_sha, pipeline_name, inputs, prNumber, prCheckId, hook.hook, repoFullName, true, ctx.triggerEvent, runHookConfig);
                         triggeredPipelines.push({
                             name: pipeline_name,
                             inputs: inputs,
@@ -343,7 +371,7 @@ export class Hooks {
                     }
                 } catch (e) {
                     this.log.warn(e, `Failed to get workflow ${workflow_id} content in repo ${owner}/${repo}`);
-                    await this.createNewRun(pipelineUniquePrefix, headSha, merge_commit_sha, pipeline_name, inputs, prNumber, prCheckId, hook.hook, repoFullName, true, ctx.triggerEvent);
+                    await this.createNewRun(pipelineUniquePrefix, headSha, merge_commit_sha, pipeline_name, inputs, prNumber, prCheckId, hook.hook, repoFullName, true, ctx.triggerEvent, runHookConfig);
                     triggeredPipelines.push({
                         name: pipeline_name,
                         inputs: inputs,
@@ -353,7 +381,7 @@ export class Hooks {
                 }
             } catch (e) {
                 this.log.warn(e, `Failed to get workflow ${workflow_id} in repo ${owner}/${repo}`);
-                await this.createNewRun(pipelineUniquePrefix, headSha, merge_commit_sha, pipeline_name, inputs, prNumber, prCheckId, hook.hook, repoFullName, true, ctx.triggerEvent);
+                await this.createNewRun(pipelineUniquePrefix, headSha, merge_commit_sha, pipeline_name, inputs, prNumber, prCheckId, hook.hook, repoFullName, true, ctx.triggerEvent, runHookConfig);
                 triggeredPipelines.push({
                     name: pipeline_name,
                     inputs: inputs,
@@ -364,7 +392,7 @@ export class Hooks {
             if (hook.hook === "onSlashCommand") {
                 if (!commandTokens) {
                     this.log.error("Slash command hook type requires a slash command");
-                    await this.createNewRun(pipelineUniquePrefix, headSha, merge_commit_sha, pipeline_name, inputs, prNumber, prCheckId, hook.hook, repoFullName, true, ctx.triggerEvent);
+                    await this.createNewRun(pipelineUniquePrefix, headSha, merge_commit_sha, pipeline_name, inputs, prNumber, prCheckId, hook.hook, repoFullName, true, ctx.triggerEvent, runHookConfig);
                     triggeredPipelines.push({
                         name: pipeline_name,
                         inputs: inputs,
@@ -375,7 +403,7 @@ export class Hooks {
                     const command = commandTokens[0];
                     if (hook.slash_command !== command) {
                         this.log.info(`Slash command ${command} does not match hook slash command ${hook.slash_command}`);
-                        await this.createNewRun(pipelineUniquePrefix, headSha, merge_commit_sha, pipeline_name, inputs, prNumber, prCheckId, hook.hook, repoFullName, true, ctx.triggerEvent);
+                        await this.createNewRun(pipelineUniquePrefix, headSha, merge_commit_sha, pipeline_name, inputs, prNumber, prCheckId, hook.hook, repoFullName, true, ctx.triggerEvent, runHookConfig);
                         triggeredPipelines.push({
                             name: pipeline_name,
                             inputs: inputs,
@@ -416,24 +444,25 @@ export class Hooks {
             // dispatch call returns, and it must find this (still unbound) record rather than an older one
             // with the same pipeline_run_name.
             let workflowRun: { id: number };
-            if (hook.hook === "onBranchMerge") {
-                // a direct push and the PR merge for the same commit can both get here: claim the run atomically
+            if (hook.hook === "onBranchMerge" || isPushHook) {
+                // a direct push and the PR merge for the same commit (or a redelivered push) can both get here:
+                // claim the run atomically
                 let claimed: { id: number } | null;
                 try {
-                    claimed = await this.claimRun(this.buildRunRecord(pipelineUniquePrefix, headSha, merge_commit_sha, pipeline_name, inputs, prNumber, prCheckId, hook.hook, repoFullName, false, ctx.triggerEvent), ctx.branch);
+                    claimed = await this.claimRun(this.buildRunRecord(pipelineUniquePrefix, headSha, merge_commit_sha, pipeline_name, inputs, prNumber, prCheckId, hook.hook, repoFullName, false, ctx.triggerEvent, runHookConfig), ctx.branch);
                 } catch (e) {
                     this.log.error(e, `Failed to record workflow run ${pipelineUniquePrefix} for ${triggerLabel}`);
                     triggeredPipelines.push({name: pipeline_name, inputs: inputs, error: `Failed to record workflow run: ${e}`});
                     continue;
                 }
                 if (!claimed) {
-                    this.log.info(`Workflow ${pipelineUniquePrefix} already ran for merge commit ${merge_commit_sha}, skipping (${triggerLabel})`);
+                    this.log.info(`Workflow ${pipelineUniquePrefix} (${runHookConfig}) already ran for merge commit ${merge_commit_sha}, skipping (${triggerLabel})`);
                     triggeredPipelines.push({name: pipeline_name, inputs: inputs, deduped: true});
                     continue;
                 }
                 workflowRun = claimed;
             } else {
-                workflowRun = await this.createNewRun(pipelineUniquePrefix, headSha, merge_commit_sha, pipeline_name, inputs, prNumber, prCheckId, hook.hook, repoFullName, false, ctx.triggerEvent);
+                workflowRun = await this.createNewRun(pipelineUniquePrefix, headSha, merge_commit_sha, pipeline_name, inputs, prNumber, prCheckId, hook.hook, repoFullName, false, ctx.triggerEvent, runHookConfig);
             }
             try {
                 const resp = await octokit.rest.actions.createWorkflowDispatch(workflowDispatch);
@@ -460,12 +489,13 @@ export class Hooks {
                        workflowRunInputs: Record<string, string>,
                        prNumber: number | null,
                        prCheckId: number,
-                       hookType: "onBranchMerge" | "onPullRequest" | "onPullRequestClose" | "onSlashCommand",
+                       hookType: HookType,
                        repoFullName: string,
                        withError: boolean = false,
-                       triggerEvent: TriggerEvent = "pull_request"
+                       triggerEvent: TriggerEvent = "pull_request",
+                       hookConfig: HookConfig = "trusted"
     ) {
-        const workflowRun = this.buildRunRecord(workflowRunName, headSha, mergeCommitSha, pipelineRunName, workflowRunInputs, prNumber, prCheckId, hookType, repoFullName, withError, triggerEvent);
+        const workflowRun = this.buildRunRecord(workflowRunName, headSha, mergeCommitSha, pipelineRunName, workflowRunInputs, prNumber, prCheckId, hookType, repoFullName, withError, triggerEvent, hookConfig);
         const [inserted] = await gha_workflow_runs(db).insert(workflowRun);
         return inserted;
     }
@@ -477,10 +507,11 @@ export class Hooks {
                            workflowRunInputs: Record<string, string>,
                            prNumber: number | null,
                            prCheckId: number,
-                           hookType: "onBranchMerge" | "onPullRequest" | "onPullRequestClose" | "onSlashCommand",
+                           hookType: HookType,
                            repoFullName: string,
                            withError: boolean,
-                           triggerEvent: TriggerEvent
+                           triggerEvent: TriggerEvent,
+                           hookConfig: HookConfig = "trusted"
     ) {
         let workflowRun = {
             name: workflowRunName,
@@ -492,6 +523,7 @@ export class Hooks {
             pr_check_id: prCheckId,
             hook: hookType,
             repo_full_name: repoFullName,
+            hook_config: hookConfig,
             ...(triggerEvent === "push" ? {trigger_event: triggerEvent} : {}),
         }
         if (withError) {
@@ -504,8 +536,9 @@ export class Hooks {
     }
 
     /**
-     * Records an onBranchMerge run unless one already exists for the same repo, hook prefix, merge commit sha and branch
- * (the same commit fast-forwarded to another branch is a separate run).
+     * Records an onBranchMerge or onPush run unless one already exists for the same repo, hook prefix, hook type,
+     * hook config, merge commit sha and branch (the same commit fast-forwarded to another branch is a separate run,
+     * and so are the trusted and draft runs of one hook).
      * A direct push and the merge of a PR for the same commit can both reach dispatch; the advisory lock makes the
      * check-then-insert atomic. The lock key ("dispatch:" + branch) is distinct from the hooks-cache key, so a git
      * clone holding the cache lock never blocks dispatch. Returns null when the run was already claimed. Throws on
@@ -517,12 +550,11 @@ export class Hooks {
                 repo_full_name: run.repo_full_name,
                 name: run.name,
                 merge_commit_sha: run.merge_commit_sha,
-                hook: "onBranchMerge",
+                hook: run.hook,
+                hook_config: run.hook_config,
                 branch: branch,
             }).orderByDesc("id").all();
-            // a row marked failed with no bound run comes from a failed dispatch and can never be re-run,
-            // so it must not block a retry. Unbound rows with no status (204 dispatch) still count.
-            const existing = candidates.find(r => !(r.status === "completed" && r.conclusion === "failure" && r.workflow_run_id == null));
+            const existing = candidates.find(r => !isFailedUnboundRun(r));
             if (existing) {
                 return null;
             }
