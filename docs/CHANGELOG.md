@@ -1,3 +1,10 @@
+# [1.25.0](https://github.com/mdolinin/gha-conductor/compare/v1.24.0...v1.25.0) (2026-12-01)
+
+
+### Features
+
+* add onPush hooks with draft self-testing and replay ([#580](https://github.com/mdolinin/gha-conductor/issues/580)) ([07992ea](https://github.com/mdolinin/gha-conductor/commit/07992ea726078542fba9497c57e3afe5bc709059))
+
 # [1.24.0](https://github.com/mdolinin/gha-conductor/compare/v1.23.1...v1.24.0) (2026-11-28)
 
 
