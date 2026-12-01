@@ -1,3 +1,10 @@
+## [1.25.1](https://github.com/mdolinin/gha-conductor/compare/v1.25.0...v1.25.1) (2026-12-01)
+
+
+### Bug Fixes
+
+* bind workflow_job events by payload run id and recreate missed run checks ([#582](https://github.com/mdolinin/gha-conductor/issues/582)) ([2e42d20](https://github.com/mdolinin/gha-conductor/commit/2e42d2076a131aaff0f4e452aae5adbcc7db3120))
+
 # [1.25.0](https://github.com/mdolinin/gha-conductor/compare/v1.24.0...v1.25.0) (2026-12-01)
 
 
