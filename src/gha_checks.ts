@@ -52,6 +52,15 @@ export interface SyncStatusPayload {
     check_run_id: number
 }
 
+/** The GitHub workflow run (and job, when known) a per-run check is created for. */
+interface RunCheckTarget {
+    owner: string,
+    repo: string,
+    jobName: string,
+    runId: number,
+    jobId: number | null
+}
+
 export class GhaChecks {
 
     log: Logger;
@@ -453,29 +462,38 @@ export class GhaChecks {
             this.log.warn(`Workflow run ${workflowJob.name} is not exist in db`);
             return;
         }
-        await this.createWorkflowRunCheck(octokit, payload, workflowRun);
+        await this.createWorkflowRunCheck(octokit, this.runCheckTarget(payload), workflowRun);
+    }
+
+    private runCheckTarget(payload: WorkflowJobEvent): RunCheckTarget {
+        return {
+            owner: payload.repository.owner.login,
+            repo: payload.repository.name,
+            jobName: payload.workflow_job.name,
+            runId: payload.workflow_job.run_id,
+            jobId: payload.workflow_job.id
+        };
     }
 
     /**
      * Creates the per-run check of a dispatched workflow run (status queued) and binds the run's row to it, the
      * workflow run and the job. Returns the row as updated, or null when the check could not be created.
      */
-    private async createWorkflowRunCheck(octokit: InstanceType<typeof ProbotOctokit>, payload: WorkflowJobEvent,
+    private async createWorkflowRunCheck(octokit: InstanceType<typeof ProbotOctokit>, run: RunCheckTarget,
                                          workflowRun: GhaWorkflowRuns): Promise<GhaWorkflowRuns | null> {
-        const workflowJob = payload.workflow_job;
-        const {headSha, checkName} = this.parseHeadShaFromJobName(workflowJob.name);
+        const {headSha, checkName} = this.parseHeadShaFromJobName(run.jobName);
         if (!headSha) {
-            this.log.error("Failed to parse head sha from pipeline name " + workflowJob.name);
+            this.log.error("Failed to parse head sha from pipeline name " + run.jobName);
             return null;
         }
         const sha = this.checkSha(workflowRun.hook, workflowRun.merge_commit_sha, headSha);
         const summary = this.formatGHCheckSummary(workflowRun, "", "queued", null);
         const params: RestEndpointMethodTypes["checks"]["create"]["parameters"] = {
-            owner: payload.repository.owner.login,
-            repo: payload.repository.name,
+            owner: run.owner,
+            repo: run.repo,
             name: checkName,
             head_sha: sha,
-            details_url: `https://github.com/${payload.repository.full_name}/actions/runs/${workflowJob.run_id}`,
+            details_url: `https://github.com/${run.owner}/${run.repo}/actions/runs/${run.runId}`,
             status: "queued",
             started_at: new Date().toISOString(),
             output: {
@@ -487,8 +505,8 @@ export class GhaChecks {
             const resp = await octokit.rest.checks.create(params);
             const check = resp.data;
             const binding = {
-                workflow_run_id: workflowJob.run_id,
-                workflow_job_id: workflowJob.id,
+                workflow_run_id: run.runId,
+                workflow_job_id: run.jobId ?? workflowRun.workflow_job_id,
                 status: check.status,
                 check_run_id: check.id,
                 workflow_run_url: check.details_url
@@ -497,7 +515,7 @@ export class GhaChecks {
             await gha_workflow_runs(db).update({id: workflowRun.id}, binding);
             return {...workflowRun, ...binding};
         } catch (error) {
-            this.log.error(error, `Failed to create ${checkName} check for workflow run ${workflowJob.name} as queued`);
+            this.log.error(error, `Failed to create ${checkName} check for workflow run ${run.jobName} as queued`);
             return null;
         }
     }
@@ -519,7 +537,7 @@ export class GhaChecks {
             return null;
         }
         this.log.warn(`Workflow run ${workflowRun.pipeline_run_name} has no check yet (queued event missed); creating it on completed`);
-        return await this.createWorkflowRunCheck(octokit, payload, workflowRun);
+        return await this.createWorkflowRunCheck(octokit, this.runCheckTarget(payload), workflowRun);
     }
 
     /**
@@ -1055,6 +1073,32 @@ export class GhaChecks {
         }
     }
 
+    /**
+     * The row with its per-run check for a status sync. A finished run whose queued event was missed never got a
+     * check, so its status would never be refreshed and the aggregate check could not complete; create the check
+     * for it here. Like the completed event (see withWorkflowRunCheck), only a finished run gets one.
+     */
+    private async withSyncedRunCheck(octokit: InstanceType<typeof ProbotOctokit>, owner: string, repo: string,
+                                     workflowRun: GhaWorkflowRuns, currentStatus: string | null): Promise<GhaWorkflowRuns> {
+        if (workflowRun.check_run_id || currentStatus !== "completed") {
+            return workflowRun;
+        }
+        const runId = Number(workflowRun.workflow_run_id);
+        let jobId: number | null = null;
+        if (!workflowRun.workflow_job_id) {
+            try {
+                const jobs = await octokit.rest.actions.listJobsForWorkflowRun({owner, repo, run_id: runId});
+                jobId = jobs.data.jobs[0]?.id ?? null;
+            } catch (error) {
+                this.log.warn({err: error}, `Failed to list jobs of workflow run ${runId}`);
+            }
+        }
+        this.log.warn(`Workflow run ${workflowRun.pipeline_run_name} has no check (queued event missed); creating it on sync`);
+        const created = await this.createWorkflowRunCheck(octokit,
+            {owner, repo, jobName: workflowRun.pipeline_run_name, runId, jobId}, workflowRun);
+        return created ?? workflowRun;
+    }
+
     async syncPRCheckStatus(octokit: InstanceType<typeof ProbotOctokit>, payload: SyncStatusPayload) {
         const checkId = payload.check_run_id;
         const owner = payload.owner;
@@ -1080,12 +1124,13 @@ export class GhaChecks {
                     });
                     const currentStatus = response.data.status;
                     const currentConclusion = response.data.conclusion;
-                    if (workflowRun.check_run_id) {
+                    const run = await this.withSyncedRunCheck(octokit, owner, repo, workflowRun, currentStatus);
+                    if (run.check_run_id) {
                         await this.updateWorkflowRunCheck(
                             octokit,
                             owner,
                             repo,
-                            workflowRun,
+                            run,
                             currentStatus,
                             currentConclusion
                         );
