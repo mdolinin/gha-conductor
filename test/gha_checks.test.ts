@@ -1502,6 +1502,81 @@ describe('gha_checks', () => {
         });
     });
 
+    describe('sync status for a run that never got its check (queued event missed)', () => {
+        const runWithoutCheck = (overrides: object = {}) => ({
+            ...findAllSuccess()[0],
+            status: 'queued',
+            conclusion: null,
+            check_run_id: null,
+            workflow_job_id: null,
+            ...overrides
+        });
+        const makeOctokit = (runStatus: string, runConclusion: string | null) => ({
+            rest: {
+                checks: {
+                    create: vi.fn().mockResolvedValue({data: {id: 77, status: 'queued', details_url: 'https://github.com/mdolinin/mono-repo-example/actions/runs/5'}}),
+                    update: vi.fn().mockResolvedValue({data: {}}),
+                    get: vi.fn().mockResolvedValue({data: {output: {}}}),
+                },
+                actions: {
+                    getWorkflowRun: vi.fn().mockResolvedValue({data: {status: runStatus, conclusion: runConclusion}}),
+                    listJobsForWorkflowRun: vi.fn().mockResolvedValue({data: {jobs: [{id: 88}]}}),
+                    downloadJobLogsForWorkflowRun: vi.fn().mockResolvedValue({data: 'logs'}),
+                }
+            }
+        });
+        const sync = {owner: 'mdolinin', repo: 'mono-repo-example', check_run_id: 4};
+
+        afterEach(() => {
+            findAllMock = findAllSuccess;
+        });
+
+        it('creates, binds and completes the check of a finished run', async () => {
+            findAllMock = vi.fn().mockImplementation(() => [runWithoutCheck()]);
+            const octokit = makeOctokit('completed', 'success');
+            // @ts-ignore
+            await checks.syncPRCheckStatus(octokit, sync);
+            expect(octokit.rest.actions.listJobsForWorkflowRun).toHaveBeenCalledWith({owner: 'mdolinin', repo: 'mono-repo-example', run_id: 5});
+            expect(octokit.rest.checks.create).toHaveBeenCalledWith(expect.objectContaining({
+                owner: 'mdolinin',
+                repo: 'mono-repo-example',
+                name: 'gha-checks',
+                head_sha: '1234567890',
+                details_url: 'https://github.com/mdolinin/mono-repo-example/actions/runs/5',
+                status: 'queued',
+            }));
+            expect(updateMock).toHaveBeenCalledWith({id: 1}, expect.objectContaining({
+                workflow_run_id: 5,
+                workflow_job_id: 88,
+                check_run_id: 77,
+            }));
+            expect(octokit.rest.checks.update).toHaveBeenCalledWith(expect.objectContaining({
+                check_run_id: 77,
+                status: 'completed',
+                conclusion: 'success',
+            }));
+            expect(logMock.warn).toHaveBeenCalledWith(expect.stringContaining("has no check (queued event missed); creating it on sync"));
+        });
+
+        it('keeps a known job id and does not list jobs', async () => {
+            findAllMock = vi.fn().mockImplementation(() => [runWithoutCheck({workflow_job_id: 99})]);
+            const octokit = makeOctokit('completed', 'success');
+            // @ts-ignore
+            await checks.syncPRCheckStatus(octokit, sync);
+            expect(octokit.rest.actions.listJobsForWorkflowRun).not.toHaveBeenCalled();
+            expect(updateMock).toHaveBeenCalledWith({id: 1}, expect.objectContaining({workflow_job_id: 99, check_run_id: 77}));
+        });
+
+        it('does not create a check for a run that is still in progress', async () => {
+            findAllMock = vi.fn().mockImplementation(() => [runWithoutCheck()]);
+            const octokit = makeOctokit('in_progress', null);
+            // @ts-ignore
+            await checks.syncPRCheckStatus(octokit, sync);
+            expect(octokit.rest.checks.create).not.toHaveBeenCalled();
+            expect(logMock.warn).toHaveBeenCalledWith(expect.stringContaining("Check run id is not exist"));
+        });
+    });
+
     describe('job log download', () => {
         const octokitWithLogError = (status: number) => ({
             rest: {
