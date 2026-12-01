@@ -848,35 +848,22 @@ describe("gha-conductor app", () => {
     }, timeout);
 
     it("when workflow job event received, update pr-status checks and workflow run checks", async () => {
-        const mock = nock("https://api.github.com")
-            .post("/app/installations/44167724/access_tokens")
-            .reply(200, {
-                token: "test",
-                permissions: {
-                    checks: "write",
-                },
-            })
+        // the run id comes from the payload: the handler makes no GitHub call of its own (the workflow run would
+        // 404 right after it is created, when the queued event arrives)
+        const getRun = nock("https://api.github.com")
             .get("/repos/mdolinin/mono-repo-example/actions/runs/7856385885")
-            .reply(200, {
-                id: 7856385885,
-            })
-            .get("/repos/mdolinin/mono-repo-example/actions/runs/7856385885")
-            .reply(200, {
-                id: 7856385885,
-            })
-            .get("/repos/mdolinin/mono-repo-example/actions/runs/7856385885")
-            .reply(200, {
-                id: 7856385885,
-            })
+            .reply(404, {message: "Not Found"});
         await probot.receive({name: "workflow_job", payload: workflowJobQueuedPayload});
         expect(updateWorkflowRunCheckQueuedMock).toHaveBeenCalledTimes(1);
+        expect(updateWorkflowRunCheckQueuedMock).toHaveBeenCalledWith(expect.anything(), workflowJobQueuedPayload);
         await probot.receive({name: "workflow_job", payload: workflowJobInProgressPayload});
         expect(updateWorkflowRunCheckInProgressMock).toHaveBeenCalledTimes(1);
         expect(updatePRStatusCheckInProgressMock).toHaveBeenCalledTimes(1);
         await probot.receive({name: "workflow_job", payload: workflowJobCompletedPayload});
         expect(updateWorkflowRunCheckCompletedMock).toHaveBeenCalledTimes(1);
         expect(updatePRStatusCheckCompletedMock).toHaveBeenCalledTimes(1);
-        expect(mock.pendingMocks()).toStrictEqual([]);
+        expect(getRun.isDone()).toBe(false);
+        nock.cleanAll();
     });
 
     it("when user click sync-status button on managed check, trigger sync PR check status", async () => {
