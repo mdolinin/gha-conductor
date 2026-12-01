@@ -1858,12 +1858,12 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@types/readable-stream@npm:^4.0.23":
-  version: 4.0.23
-  resolution: "@types/readable-stream@npm:4.0.23"
+"@types/readable-stream@npm:^4.0.25":
+  version: 4.0.25
+  resolution: "@types/readable-stream@npm:4.0.25"
   dependencies:
     "@types/node": "npm:*"
-  checksum: 10c0/89ae3f6a53d186252c4c957b715c8dc12b318be30aeb3546f6513163572e5eebe0f61261e70c6d3f7496d63741ed6f92fbc5d17bfe9a72b0abfe720ee8fa471a
+  checksum: 10c0/dde5e05df207e1d2e05af52c7fcf0e14d12524c73961489264d6bdf2784b5905176d1f5bcaca7828be3b2827e0f2873513146597a55beb06e9e7e153c72bebae
   languageName: node
   linkType: hard
 
@@ -4428,7 +4428,7 @@ __metadata:
     "@types/js-yaml": "npm:^4.0.9"
     "@types/node": "npm:^24.10.0"
     "@types/pino-std-serializers": "npm:^4.0.0"
-    "@types/readable-stream": "npm:^4.0.23"
+    "@types/readable-stream": "npm:^4.0.25"
     "@vitest/coverage-v8": "npm:^5.1.2"
     ajv: "npm:^8.18.0"
     cross-var: "npm:^1.1.0"
