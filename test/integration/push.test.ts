@@ -9,6 +9,7 @@ import db, {gha_hooks, gha_workflow_runs} from "../../src/db/database.js";
 import {Hooks} from "../../src/hooks.js";
 import pushDirectPayload from "../fixtures/push.direct.json" with {type: "json"};
 import pushOnPushPayload from "../fixtures/push.on_push.json" with {type: "json"};
+import workflowJobCompletedPayload from "../fixtures/workflow_job.completed.json" with {type: "json"};
 import {DIRECT_PUSH, hooksYaml, REPO, resetDb, seedHooks, silentLog} from "./helpers.js";
 
 // The push webhook end to end against real Postgres: hooks snapshot, run claiming and dedupe, run records and
@@ -84,6 +85,10 @@ function mockGitHub(opts: { pullsForCommit?: unknown[] } = {}): GitHubMock {
 }
 
 async function receivePush(payload: Record<string, any> = pushDirectPayload) {
+    await receive("push", payload);
+}
+
+async function receive(name: string, payload: Record<string, any>) {
     const probot = new Probot({
         appId: 123,
         privateKey,
@@ -91,7 +96,7 @@ async function receivePush(payload: Record<string, any> = pushDirectPayload) {
         Octokit: ProbotOctokit.defaults({retry: {enabled: false}, throttle: {enabled: false}}),
     });
     await probot.load(myProbotApp);
-    await probot.receive({name: "push", id: "1", payload: JSON.parse(JSON.stringify(payload))} as any);
+    await probot.receive({name, id: "1", payload: JSON.parse(JSON.stringify(payload))} as any);
 }
 
 afterAll(() => db.dispose());
@@ -139,6 +144,38 @@ describe("direct push webhook against Postgres", () => {
             pr_check_id: 7n,
             workflow_run_id: 9001n,
         });
+    });
+
+    it("completes the run and push-status when the run's queued event was missed", async () => {
+        const gh = mockGitHub();
+        await receivePush();
+        const [dispatched] = await gha_workflow_runs(db).find({repo_full_name: REPO}).all();
+        expect(dispatched.check_run_id).toBeNull();
+
+        // only the completed event arrives: the queued one was lost, or failed before creating the run check
+        nock(API).get(`${R}/actions/jobs/31337/logs`).reply(200, "job logs");
+        await receive("workflow_job", {
+            ...workflowJobCompletedPayload,
+            workflow_job: {
+                ...workflowJobCompletedPayload.workflow_job,
+                id: 31337,
+                run_id: 9001,
+                name: `platform-example-app-deploy-${AFTER}`,
+                conclusion: "success",
+            },
+            repository: pushDirectPayload.repository,
+        });
+
+        expect(gh.checkCreates.map(c => c.name)).toEqual(["push-status", "platform-example-app-deploy"]);
+        const [run] = await gha_workflow_runs(db).find({repo_full_name: REPO}).all();
+        expect(run).toMatchObject({
+            workflow_run_id: 9001n,
+            workflow_job_id: 31337n,
+            check_run_id: 7n,
+            status: "completed",
+            conclusion: "success",
+        });
+        expect(gh.checkUpdates.at(-1)).toMatchObject({status: "completed", conclusion: "success"});
     });
 
     it("does not dispatch again when the same push is redelivered", async () => {

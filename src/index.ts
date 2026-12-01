@@ -769,16 +769,13 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
         const payload = context.payload;
         app.log.info(`workflow_job.${payload.action} event received for ${payload.workflow_job.name}`);
         const workflowJob = payload.workflow_job;
+        // the payload's run_id is the run's id; no need to read the run back, which 404s for a second or two after
+        // GitHub creates it, exactly when the queued event arrives
         if (workflowJob.run_id) {
             try {
-                const workflowRun = await context.octokit.rest.actions.getWorkflowRun({
-                    owner: payload.repository.owner.login,
-                    repo: payload.repository.name,
-                    run_id: workflowJob.run_id
-                });
                 switch (payload.action) {
                     case "queued":
-                        await checks.updateWorkflowRunCheckQueued(context.octokit, payload as WorkflowJobQueuedEvent, workflowRun.data.id);
+                        await checks.updateWorkflowRunCheckQueued(context.octokit, payload as WorkflowJobQueuedEvent);
                         break;
                     case "in_progress":
                         await checks.updateWorkflowRunCheckInProgress(context.octokit, payload as WorkflowJobInProgressEvent);
@@ -790,7 +787,7 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
                         break;
                 }
             } catch (e) {
-                app.log.error(e, `Failed to get workflow run for ${workflowJob.run_id} in repo ${payload.repository.full_name}`);
+                app.log.error(e, `Failed to handle workflow_job.${payload.action} for ${workflowJob.name} (run ${workflowJob.run_id}) in repo ${payload.repository.full_name}`);
             }
         }
     });
