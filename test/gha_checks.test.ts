@@ -1502,6 +1502,31 @@ describe('gha_checks', () => {
         });
     });
 
+    describe('job log download', () => {
+        const octokitWithLogError = (status: number) => ({
+            rest: {
+                actions: {
+                    downloadJobLogsForWorkflowRun: vi.fn().mockRejectedValue(Object.assign(new Error("Unknown error"), {status}))
+                }
+            }
+        });
+
+        it('logs a 404 (log not uploaded yet) at info, not warn', async () => {
+            // @ts-ignore
+            const log = await checks.getWorkflowJobLog(octokitWithLogError(404), "mdolinin", "mono-repo-example", 42, 1000);
+            expect(log).toBeNull();
+            expect(logMock.warn).not.toHaveBeenCalled();
+            expect(logMock.info).toHaveBeenCalledWith(expect.stringContaining("Log for workflow job 42 is not available yet"));
+        });
+
+        it('still warns on any other error', async () => {
+            // @ts-ignore
+            const log = await checks.getWorkflowJobLog(octokitWithLogError(500), "mdolinin", "mono-repo-example", 42, 1000);
+            expect(log).toBeNull();
+            expect(logMock.warn).toHaveBeenCalledWith({err: expect.anything()}, "Failed to get workflow job log for 42");
+        });
+    });
+
     describe('when the same hook is triggered twice for the same head sha (e.g. repeated slash command)', () => {
         const pipelineRunName = workflowJobQueuedPayload.workflow_job.name;
         const repoFullName = "mdolinin/mono-repo-example";

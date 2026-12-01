@@ -619,7 +619,8 @@ export class GhaChecks {
             this.log.warn(`Workflow run ${workflowJob.name} is not exist in db`);
             return;
         }
-        // a run without a check is skipped here and gets it on completed (see withWorkflowRunCheck)
+        // only updates an existing check; if the queued event was missed, the check is created on completed
+        // (see withWorkflowRunCheck), never here, so a queued/in_progress race can't create it twice
         await this.updateWorkflowRunCheck(octokit, payload.repository.owner.login, payload.repository.name, workflowRun, "in_progress", null);
     }
 
@@ -701,7 +702,13 @@ export class GhaChecks {
             const data = String(workflowJobLogResp.data);
             workflowJobLog = this.truncateStringToByteLength(data, logMaxBytesize);
         } catch (error) {
-            this.log.warn({err: error}, `Failed to get workflow job log for ${jobId}`);
+            // right after a job completes GitHub can redirect to a log blob that isn't uploaded yet (404 BlobNotFound);
+            // the summary is re-rendered on later events of the same check, which fetch the log again
+            if ((error as {status?: number}).status === 404) {
+                this.log.info(`Log for workflow job ${jobId} is not available yet`);
+            } else {
+                this.log.warn({err: error}, `Failed to get workflow job log for ${jobId}`);
+            }
         }
         if (workflowJobLog === null) {
             return null;
