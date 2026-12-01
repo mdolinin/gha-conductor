@@ -1,3 +1,11 @@
+## [1.25.2](https://github.com/mdolinin/gha-conductor/compare/v1.25.1...v1.25.2) (2026-12-01)
+
+
+### Bug Fixes
+
+* log a not-yet-uploaded job log at info instead of warn ([#584](https://github.com/mdolinin/gha-conductor/issues/584)) ([459f84f](https://github.com/mdolinin/gha-conductor/commit/459f84f2304fc9ab8f0744ed04b93647775fac87))
+* sync status creates the missing check of a finished run ([#586](https://github.com/mdolinin/gha-conductor/issues/586)) ([d2784f6](https://github.com/mdolinin/gha-conductor/commit/d2784f6fbde744432cb7c14dd52fde1a855a8d2f))
+
 ## [1.25.1](https://github.com/mdolinin/gha-conductor/compare/v1.25.0...v1.25.1) (2026-12-01)
 
 
