@@ -181,10 +181,27 @@ __metadata:
   languageName: node
   linkType: hard
 
+"@databases/pg-config@npm:^4.0.0":
+  version: 4.0.0
+  resolution: "@databases/pg-config@npm:4.0.0"
+  dependencies:
+    cosmiconfig: "npm:^8.1.0"
+    funtypes: "npm:^4.1.0"
+  checksum: 10c0/1ebba1d343eac2cc40cfcc4b9eeb39cbcc862858bbbc6949e983ff20e8700f9ddae235717c713d3cd131c3454a5fa2952b450adc700e7b3d9a9c2e702f9e1c55
+  languageName: node
+  linkType: hard
+
 "@databases/pg-connection-string@npm:^1.0.0":
   version: 1.0.0
   resolution: "@databases/pg-connection-string@npm:1.0.0"
   checksum: 10c0/0fcab483c85abae47d83bd5ca06f4eeb67b71666a2546144032a46243b701f4d93e3f10d373ab69ed46283d99e26c604f528c013d767aa6edc795dc69a17705e
+  languageName: node
+  linkType: hard
+
+"@databases/pg-connection-string@npm:^2.0.0":
+  version: 2.0.0
+  resolution: "@databases/pg-connection-string@npm:2.0.0"
+  checksum: 10c0/84e35c65d3f50986c5d407615875c761116a46c3f228ad59ae31df9c2d051092dfe311d9e1ad13caa78f7626b9855a561f43abe73d281c7af20d002ebfb8a710
   languageName: node
   linkType: hard
 
@@ -195,6 +212,13 @@ __metadata:
   languageName: node
   linkType: hard
 
+"@databases/pg-data-type-id@npm:^4.0.0":
+  version: 4.0.0
+  resolution: "@databases/pg-data-type-id@npm:4.0.0"
+  checksum: 10c0/c0020441d83de2190431f90ebf008202a4ce86088dd94c1ec1bdb2c4f8deb42915440879a14384ba3d266194e606cafb9424103fd67fc06bdff5ed98687dc94d
+  languageName: node
+  linkType: hard
+
 "@databases/pg-errors@npm:^1.0.0":
   version: 1.0.0
   resolution: "@databases/pg-errors@npm:1.0.0"
@@ -202,13 +226,20 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@databases/pg-migrations@npm:^5.0.3":
-  version: 5.0.3
-  resolution: "@databases/pg-migrations@npm:5.0.3"
+"@databases/pg-errors@npm:^2.0.0":
+  version: 2.0.0
+  resolution: "@databases/pg-errors@npm:2.0.0"
+  checksum: 10c0/1a13c69e6b3f9be47c84afea19358aa8b43f8ff3632fe49a851ebe54c7707f76c153699870768951b39e3b1514bb12cedb738cd083c9cb1a0530ced30aa35adb
+  languageName: node
+  linkType: hard
+
+"@databases/pg-migrations@npm:^6.0.0":
+  version: 6.0.0
+  resolution: "@databases/pg-migrations@npm:6.0.0"
   dependencies:
     "@databases/migrations-base": "npm:^3.0.1"
-    "@databases/pg": "npm:^5.5.0"
-    "@databases/pg-config": "npm:^3.2.0"
+    "@databases/pg": "npm:^6.0.0"
+    "@databases/pg-config": "npm:^4.0.0"
     assert-never: "npm:^1.2.1"
     chalk: "npm:^4.1.0"
     interrogator: "npm:^2.0.0"
@@ -218,7 +249,7 @@ __metadata:
     sucrase: "npm:^3.16.0"
   bin:
     pg-migrations: lib/cli.js
-  checksum: 10c0/77ad44a69790e4119f469cc88238afd39fc510ba60c3f7fa20c1a060aad1846cdfd18163449a21a2c5fc101a7bf3098697e95671e13b90e33467d5d9c35abe55
+  checksum: 10c0/f3f700d0e0dc8619ac1036f9c58820d7a60f92fd585a4cd60b1e7769b4569edf290b12983c3a1997cc283f7facb5c8c9fc5385b8cf6f2fe2818e6606d2d95fe4
   languageName: node
   linkType: hard
 
@@ -294,6 +325,27 @@ __metadata:
   languageName: node
   linkType: hard
 
+"@databases/pg@npm:^6.0.0":
+  version: 6.1.0
+  resolution: "@databases/pg@npm:6.1.0"
+  dependencies:
+    "@babel/code-frame": "npm:^7.0.0"
+    "@databases/escape-identifier": "npm:^1.0.3"
+    "@databases/pg-config": "npm:^4.0.0"
+    "@databases/pg-connection-string": "npm:^2.0.0"
+    "@databases/pg-data-type-id": "npm:^4.0.0"
+    "@databases/pg-errors": "npm:^2.0.0"
+    "@databases/push-to-async-iterable": "npm:^3.0.0"
+    "@databases/shared": "npm:^3.2.0"
+    "@databases/split-sql-query": "npm:^1.0.4"
+    "@databases/sql": "npm:^3.3.0"
+    assert-never: "npm:^1.2.1"
+    pg: "npm:^8.4.2"
+    pg-cursor: "npm:^2.4.2"
+  checksum: 10c0/f687ff8ad27b352968e7013557ed7863d99fa1de1d69883de7b47f24a14d28f0e1731007843296d13e1b6ac42ebc58a326c07164abda0ce3060df401aad3b3b2
+  languageName: node
+  linkType: hard
+
 "@databases/push-to-async-iterable@npm:^3.0.0":
   version: 3.0.0
   resolution: "@databases/push-to-async-iterable@npm:3.0.0"
@@ -332,6 +384,19 @@ __metadata:
     "@databases/split-sql-query": "npm:^1.0.4"
     "@databases/sql": "npm:^3.3.0"
   checksum: 10c0/56f197609c0c9165a92dde79d800ace096a885cfc6792221af7af92c5fbae7f53c9e99e203e985bef9ab630ee2b651b73fe6c2d64579468e3f9633aad21d0c9f
+  languageName: node
+  linkType: hard
+
+"@databases/shared@npm:^3.2.0":
+  version: 3.2.0
+  resolution: "@databases/shared@npm:3.2.0"
+  dependencies:
+    "@databases/connection-pool": "npm:^1.1.0"
+    "@databases/lock": "npm:^2.1.0"
+    "@databases/queue": "npm:^1.0.1"
+    "@databases/split-sql-query": "npm:^1.0.4"
+    "@databases/sql": "npm:^3.3.0"
+  checksum: 10c0/fa164a1f4bce2a94cab1e5ae493abb0d57cc3c9d1746c69edc6f60a4d6dc50bea1e1a621845c00ca71f8f6e0ef7afd10efa2425c3ae1e4a7e17ddb2c6c29a6a6
   languageName: node
   linkType: hard
 
@@ -4415,7 +4480,7 @@ __metadata:
   resolution: "gha-conductor@workspace:."
   dependencies:
     "@databases/pg": "npm:^5.5.0"
-    "@databases/pg-migrations": "npm:^5.0.3"
+    "@databases/pg-migrations": "npm:^6.0.0"
     "@databases/pg-schema-cli": "npm:^4.5.0"
     "@databases/pg-typed": "npm:^4.4.1"
     "@octokit/openapi-types": "npm:^29.0.1"

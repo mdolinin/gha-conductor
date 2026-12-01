@@ -41,7 +41,7 @@
     "yaml": "^2.8.3"
   },
   "devDependencies": {
-    "@databases/pg-migrations": "^5.0.3",
+    "@databases/pg-migrations": "^6.0.0",
     "@octokit/openapi-types": "^29.0.1",
     "@octokit/openapi-webhooks-types": "12.1.0",
     "@octokit/plugin-rest-endpoint-methods": "^17.0.0",
