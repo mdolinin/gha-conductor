@@ -3,7 +3,7 @@ import {Logger, ProbotOctokit} from "probot";
 import type {RestEndpointMethodTypes} from "@octokit/plugin-rest-endpoint-methods";
 import {HookType} from "./__generated__/_enums.js";
 import db, {gha_hooks, gha_workflow_runs} from "./db/database.js";
-import {withAdvisoryLock} from "./db/locks.js";
+import {DISPATCH_LOCK_TIMEOUTS, withAdvisoryLock} from "./db/locks.js";
 import {GhaHook, TriggerEvent} from "./gha_loader.js";
 import {GhaHooks} from "./__generated__/index.js";
 import {load} from "js-yaml";
@@ -545,7 +545,7 @@ export class Hooks {
      * lock/DB errors; callers must not dispatch without a recorded row.
      */
     async claimRun(run: ReturnType<Hooks["buildRunRecord"]>, branch: string): Promise<{ id: number } | null> {
-        return withAdvisoryLock(run.repo_full_name, `dispatch:${branch}`, async (tx) => {
+        return withAdvisoryLock(run.repo_full_name, `dispatch:${branch}`, DISPATCH_LOCK_TIMEOUTS, async (tx) => {
             const candidates = await gha_workflow_runs(tx).find({
                 repo_full_name: run.repo_full_name,
                 name: run.name,
