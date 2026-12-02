@@ -23,7 +23,7 @@
     "simulate": "node_modules/.bin/probot receive -e pull_request -p test/fixtures/pull_request.labeled.json ./lib/index.js"
   },
   "dependencies": {
-    "@databases/pg": "^5.5.0",
+    "@databases/pg": "^6.1.0",
     "@databases/pg-schema-cli": "^4.5.0",
     "@databases/pg-typed": "^4.4.1",
     "@probot/get-private-key": "^2.1.1",
