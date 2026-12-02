@@ -1,3 +1,10 @@
+## [1.25.3](https://github.com/mdolinin/gha-conductor/compare/v1.25.2...v1.25.3) (2026-12-02)
+
+
+### Bug Fixes
+
+* bound advisory lock waits and stuck transactions with Postgres timeouts ([#590](https://github.com/mdolinin/gha-conductor/issues/590)) ([89fd057](https://github.com/mdolinin/gha-conductor/commit/89fd0577ff71f3afa277c9a39501c0aa2a2fa0d5))
+
 ## [1.25.2](https://github.com/mdolinin/gha-conductor/compare/v1.25.1...v1.25.2) (2026-12-01)
 
 
