@@ -1,8 +1,8 @@
 import {afterAll, beforeEach, describe, expect, it} from "vitest";
-import db, {gha_hooks, gha_workflow_runs} from "../../src/db/database.js";
+import db, {gha_hooks, gha_workflow_runs, sql} from "../../src/db/database.js";
 import {DirectPush} from "../../src/direct_push.js";
 import {Hooks, mapToHook} from "../../src/hooks.js";
-import {withAdvisoryLock} from "../../src/db/locks.js";
+import {DISPATCH_LOCK_TIMEOUTS, HOOKS_CACHE_LOCK_TIMEOUTS, withAdvisoryLock} from "../../src/db/locks.js";
 import {DIRECT_PUSH, hooksYaml, ON_PUSH_YAML, REPO, resetDb, seedHooks, silentLog} from "./helpers.js";
 
 const SHA = "2222222222222222222222222222222222222222";
@@ -142,7 +142,7 @@ describe("workflow run records in Postgres", () => {
 
     it("claimRun waits for the dispatch lock and sees a run committed by its holder", async () => {
         let claims: Promise<unknown>[] = [];
-        await withAdvisoryLock(REPO, "dispatch:main", async (tx) => {
+        await withAdvisoryLock(REPO, "dispatch:main", DISPATCH_LOCK_TIMEOUTS, async (tx) => {
             // claims started while another dispatch holds the lock must queue behind it, not race it
             claims = Array.from({length: 4}, () => hooks.claimRun(run(), "main"));
             await new Promise(resolve => setTimeout(resolve, 300));
@@ -173,5 +173,54 @@ describe("onPush hooks in Postgres", () => {
         });
         const other = await gha_hooks(db).find({repo_full_name: REPO, hook: "onBranchMerge"}).all();
         expect(mapToHook(other[0]).push_trigger_conditions).toBeUndefined();
+    });
+});
+
+describe("advisory lock timeouts in Postgres", () => {
+    const fast = {lockTimeoutMilliseconds: 200, idleInTransactionSessionTimeoutMilliseconds: 10_000};
+    const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+
+    it("a waiter gives up with lock_not_available when the holder keeps the lock past its lock timeout", async () => {
+        let waiter: Promise<unknown> = Promise.resolve();
+        await withAdvisoryLock(REPO, "dispatch:main", DISPATCH_LOCK_TIMEOUTS, async () => {
+            waiter = withAdvisoryLock(REPO, "dispatch:main", fast, async () => "ran");
+            await expect(waiter).rejects.toMatchObject({code: "55P03"});
+        });
+        // the lock is free again once the holder commits
+        await expect(withAdvisoryLock(REPO, "dispatch:main", fast, async () => "ran")).resolves.toBe("ran");
+    });
+
+    it("a waiter for a different key is not blocked", async () => {
+        await withAdvisoryLock(REPO, "dispatch:main", DISPATCH_LOCK_TIMEOUTS, async () => {
+            await expect(withAdvisoryLock(REPO, "dispatch:release", fast, async () => "ran")).resolves.toBe("ran");
+        });
+    });
+
+    it("an idle holder is terminated and releases the lock", async () => {
+        const holder = withAdvisoryLock(REPO, "dispatch:main", {...fast, idleInTransactionSessionTimeoutMilliseconds: 200}, async (tx) => {
+            await sleep(600); // idle in transaction, e.g. a hung call made while holding the lock
+            await tx.query(sql`SELECT 1`);
+        });
+        await expect(holder).rejects.toThrow();
+        await expect(withAdvisoryLock(REPO, "dispatch:main", fast, async () => "ran")).resolves.toBe("ran");
+    });
+
+    it("cancels a statement that runs past the transaction's statement timeout", async () => {
+        await expect(withAdvisoryLock(REPO, "dispatch:main", {...fast, statementTimeoutMilliseconds: 200},
+            (tx) => tx.query(sql`SELECT pg_sleep(1)`))).rejects.toMatchObject({code: "57014"});
+    });
+
+    it("limits stay local to the transaction", async () => {
+        await withAdvisoryLock(REPO, "dispatch:main", {...fast, statementTimeoutMilliseconds: 1_234}, async (tx) => {
+            expect((await tx.query(sql`SHOW statement_timeout`))[0].statement_timeout).toBe("1234ms");
+        });
+        // pooled connections fall back to the connection-level backstop
+        expect((await db.query(sql`SHOW statement_timeout`))[0].statement_timeout).toBe("1min");
+    });
+
+    it("hooks-cache limits allow a long reload: the lock wait outlasts the dispatch limit and fits the statement limit", () => {
+        expect(HOOKS_CACHE_LOCK_TIMEOUTS.lockTimeoutMilliseconds).toBeGreaterThan(DISPATCH_LOCK_TIMEOUTS.lockTimeoutMilliseconds);
+        expect(HOOKS_CACHE_LOCK_TIMEOUTS.statementTimeoutMilliseconds).toBeGreaterThanOrEqual(HOOKS_CACHE_LOCK_TIMEOUTS.lockTimeoutMilliseconds);
+        expect(HOOKS_CACHE_LOCK_TIMEOUTS.idleInTransactionSessionTimeoutMilliseconds).toBeGreaterThan(HOOKS_CACHE_LOCK_TIMEOUTS.lockTimeoutMilliseconds);
     });
 });
