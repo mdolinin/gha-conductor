@@ -24,6 +24,12 @@ const ansiRegex = new RegExp(ansiPattern, 'g');
 /** GitHub accepts at most this many annotations in one check run update */
 const MAX_ANNOTATIONS_PER_UPDATE = 50;
 
+/** GitHub answers 403 "This workflow is already running" when asked to re-run a run that hasn't finished. */
+function isAlreadyRunning(error: unknown): boolean {
+    const {status, message} = error as {status?: number; message?: string};
+    return status === 403 && typeof message === "string" && message.includes("already running");
+}
+
 export enum PRCheckName {
     PRStatus = "pr-status",
     PRMerge = "pr-merge",
@@ -1058,7 +1064,13 @@ export class GhaChecks {
                 await octokit.rest.actions.reRunWorkflow(params);
                 this.log.info(`Re-run workflow ${workflowRun.pipeline_run_name} with id ${workflowRun.workflow_run_id} for ${this.targetLabel(workflowRun.pr_number, workflowRun.head_sha)} created`);
             } catch (error) {
-                this.log.error(error, `Failed to re-run workflow ${workflowRun.pipeline_run_name} with id ${workflowRun.workflow_run_id} for ${this.targetLabel(workflowRun.pr_number, workflowRun.head_sha)}`);
+                const label = `${workflowRun.pipeline_run_name} with id ${workflowRun.workflow_run_id} for ${this.targetLabel(workflowRun.pr_number, workflowRun.head_sha)}`;
+                if (isAlreadyRunning(error)) {
+                    // the run is still going, so its job events update the re-created check just as a re-run's would
+                    this.log.warn(`Workflow run ${label} is already running; its result will update the check`);
+                } else {
+                    this.log.error(error, `Failed to re-run workflow ${label}`);
+                }
             }
         }
     }
