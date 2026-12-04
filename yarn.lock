@@ -1113,6 +1113,17 @@ __metadata:
   languageName: node
   linkType: hard
 
+"@octokit/plugin-rest-endpoint-methods@npm:^18.0.0":
+  version: 18.0.0
+  resolution: "@octokit/plugin-rest-endpoint-methods@npm:18.0.0"
+  dependencies:
+    "@octokit/types": "npm:^17.0.0"
+  peerDependencies:
+    "@octokit/core": ">=6"
+  checksum: 10c0/985db957c7e7d98fffdfce9562f9fae44b37a8c7c5398965b85baa5ca34de35dc08a179a368aa8659115f1f0c226d242177b02b1861af4899b7713e9d91c4d3f
+  languageName: node
+  linkType: hard
+
 "@octokit/plugin-retry@npm:^8.0.0, @octokit/plugin-retry@npm:^8.0.1":
   version: 8.1.1
   resolution: "@octokit/plugin-retry@npm:8.1.1"
@@ -4494,7 +4505,7 @@ __metadata:
     "@databases/pg-typed": "npm:^4.4.1"
     "@octokit/openapi-types": "npm:^29.0.1"
     "@octokit/openapi-webhooks-types": "npm:12.2.0"
-    "@octokit/plugin-rest-endpoint-methods": "npm:^17.0.0"
+    "@octokit/plugin-rest-endpoint-methods": "npm:^18.0.0"
     "@probot/get-private-key": "npm:^2.1.1"
     "@semantic-release/changelog": "npm:^6.0.3"
     "@semantic-release/git": "npm:^11.0.1"
