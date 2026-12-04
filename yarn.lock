@@ -670,17 +670,17 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@mswjs/interceptors@npm:^0.44.0":
-  version: 0.44.0
-  resolution: "@mswjs/interceptors@npm:0.44.0"
+"@mswjs/interceptors@npm:^0.45.14":
+  version: 0.45.14
+  resolution: "@mswjs/interceptors@npm:0.45.14"
   dependencies:
     "@open-draft/until": "npm:^3.0.1"
     "@types/debug": "npm:^4.1.13"
     debug: "npm:^4.4.3"
     is-node-process: "npm:^1.2.0"
     outvariant: "npm:^1.4.3"
-    rettime: "npm:^0.11.11"
-  checksum: 10c0/4bb2eb1cee5d549809f3456b811dbefa2727d28b82083e48801a9329f8070ef433667cc1996f995dfbbe450f160a147c3ceb6455826b2ed62104bb3f0e87c2f5
+    rettime: "npm:^0.11.12"
+  checksum: 10c0/c01eb5271e706e2a7d3562869a647a79642726f94be74e0121d9f7b4feacdf24e0c4dc4a54dd49d37bbed8ec25bc7e9eac6b4dfb60fb8e6c121321c4fd1ff5ac
   languageName: node
   linkType: hard
 
@@ -4513,7 +4513,7 @@ __metadata:
     js-yaml: "npm:^4.3.2"
     json-schema-to-typescript: "npm:^16.0.0"
     minimatch: "npm:^11.0.9"
-    nock: "npm:^15.0.5"
+    nock: "npm:^15.0.7"
     pino: "npm:^10.4.0"
     pino-pretty: "npm:^13.0.0"
     probot: "npm:14.3.2"
@@ -6302,12 +6302,12 @@ __metadata:
   languageName: node
   linkType: hard
 
-"nock@npm:^15.0.5":
-  version: 15.0.5
-  resolution: "nock@npm:15.0.5"
+"nock@npm:^15.0.7":
+  version: 15.0.7
+  resolution: "nock@npm:15.0.7"
   dependencies:
-    "@mswjs/interceptors": "npm:^0.44.0"
-  checksum: 10c0/1265620beacebf5436d8f83b1d6001353953a29f1889e42bc3339dfb5ff405743f74afe0a480d9040365744d05952b6b5e580108fccebc5a2bb0d70bb5de8c92
+    "@mswjs/interceptors": "npm:^0.45.14"
+  checksum: 10c0/39baa28ca2514d4849108a929b9dbc7c6e5ebb41f600460d1447acbe49cddd45ec66b2ca51c198d7e3a2efbf1e8c2167f33b0d745638a12b92c9d1fb95f95b0d
   languageName: node
   linkType: hard
 
@@ -7813,10 +7813,10 @@ __metadata:
   languageName: node
   linkType: hard
 
-"rettime@npm:^0.11.11":
-  version: 0.11.12
-  resolution: "rettime@npm:0.11.12"
-  checksum: 10c0/d785a4b82535ccff6a47e9418456140d3b9317914e4a5134c41ba2e07f0573397b76e299ab9f4bbb73227a19f370056c2d5df6c4703193a9c5741f24705bd952
+"rettime@npm:^0.11.12":
+  version: 0.11.13
+  resolution: "rettime@npm:0.11.13"
+  checksum: 10c0/7782d10049fec4a8c5306a185a97ca21204e0852957a7b035ec6412db87682b0de2626becbcb46b20e23d64b4ccd84db21db652f740a17fbdbc6f37f1b5e5541
   languageName: node
   linkType: hard
 
