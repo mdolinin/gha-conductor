@@ -1,3 +1,10 @@
+## [1.25.4](https://github.com/mdolinin/gha-conductor/compare/v1.25.3...v1.25.4) (2026-12-04)
+
+
+### Bug Fixes
+
+* log a re-run of a still-running workflow as a warning, not an error ([#594](https://github.com/mdolinin/gha-conductor/issues/594)) ([78f044c](https://github.com/mdolinin/gha-conductor/commit/78f044c68c56b65d581ea8953b5cf5f4f0a6ef8d))
+
 ## [1.25.3](https://github.com/mdolinin/gha-conductor/compare/v1.25.2...v1.25.3) (2026-12-02)
 
 
