@@ -1063,6 +1063,38 @@ describe('gha_checks', () => {
         });
     });
 
+    describe('when GitHub refuses the re-run', () => {
+        const reRunPayload = (): ReRunPayload => ({
+            check_run_id: checkRunRequestedActionPayload.check_run.id,
+            owner: checkRunRequestedActionPayload.repository.owner.login,
+            repo: checkRunRequestedActionPayload.repository.name,
+            requested_action_identifier: PRCheckAction.ReRun,
+        });
+        const octokitWith = (reRunWorkflow: ReturnType<typeof vi.fn>) => ({
+            rest: {
+                checks: {create: vi.fn().mockResolvedValue({data: {id: 21439086478, status: 'queued', details_url: ''}, status: 201})},
+                actions: {reRunWorkflow},
+            },
+        });
+        const httpError = (status: number, message: string) => Object.assign(new Error(message), {status, name: "HttpError"});
+
+        it('should only warn when the workflow is already running', async () => {
+            const reRunWorkflowMock = vi.fn().mockRejectedValue(httpError(403, "This workflow is already running - https://docs.github.com/rest/actions/workflow-runs#re-run-a-workflow"));
+            // @ts-ignore
+            await checks.triggerReRunPRCheck(octokitWith(reRunWorkflowMock), reRunPayload());
+            expect(reRunWorkflowMock).toHaveBeenCalledWith(expect.objectContaining({run_id: 5}));
+            expect(logMock.error).not.toHaveBeenCalled();
+            expect(logMock.warn).toHaveBeenCalledWith(expect.stringMatching(/^Workflow run .* with id 5 for .* is already running; its result will update the check$/));
+        });
+
+        it('should still log an error for any other failure', async () => {
+            const reRunWorkflowMock = vi.fn().mockRejectedValue(httpError(403, "Resource not accessible by integration"));
+            // @ts-ignore
+            await checks.triggerReRunPRCheck(octokitWith(reRunWorkflowMock), reRunPayload());
+            expect(logMock.error).toHaveBeenCalledWith(expect.any(Error), expect.stringContaining("Failed to re-run workflow"));
+        });
+    });
+
     it('should trigger re-run of only failed workflows, when re-run-failed button clicked', async () => {
         const reRunPayload: ReRunPayload = {
             check_run_id: checkRunRequestedActionPayload.check_run.id,
