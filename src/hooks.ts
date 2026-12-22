@@ -153,7 +153,8 @@ export class Hooks {
             }).all();
             this.mergeHooksFromDbWithPRHooksByUniquePrefix(mainHooks, [], allHooks);
         } else {
-            // an open PR's own hooks files are unreviewed: only the base branch's hooks run
+            // an open PR's own hooks files are unreviewed: only the base branch's hooks run. A PR that fixes a broken
+            // base hook therefore still runs the broken one and fails pr-status until merged; that trade-off is intended.
             const mainHooks = await gha_hooks(db).find({
                 repo_full_name: repo_full_name,
                 branch: baseBranch,

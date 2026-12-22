@@ -66,6 +66,10 @@ gha-conductor still validates the changed files on `pr-status`, and reports them
 `pr-hooks-not-applied` check (conclusion `neutral`, never blocking).
 `onBranchMerge` hooks of a merged pull request use the merged files, which are now part of the base branch.
 
+This also applies to a pull request that fixes a broken hook on the base branch (for example a `pipelineRef.ref` that no longer exists):
+the PR still runs the base branch's broken hook, so its `pr-status` fails until the fix is merged.
+Merge such a fix with that check failing (an admin merge if `pr-status` is a required check).
+
 Example of `.gha.yaml` file:
 
 ```yaml
