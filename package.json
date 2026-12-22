@@ -18,8 +18,8 @@
     "test": "vitest",
     "test:integration": "vitest run --config vitest.integration.config.ts",
     "generate": "node scripts/generate.js",
-    "db:migrate": "dotenv -- cross-var pg-migrations apply --directory migrations --database %DATABASE_URL%",
-    "db:generate": "dotenv -- cross-var npx @databases/pg-schema-cli --database %DATABASE_URL% --directory ./src/__generated__",
+    "db:migrate": "node ./node_modules/dotenv-cli/cli.js -- cross-var pg-migrations apply --directory migrations --database %DATABASE_URL%",
+    "db:generate": "node ./node_modules/dotenv-cli/cli.js -- cross-var npx @databases/pg-schema-cli --database %DATABASE_URL% --directory ./src/__generated__",
     "simulate": "node_modules/.bin/probot receive -e pull_request -p test/fixtures/pull_request.labeled.json ./lib/index.js"
   },
   "dependencies": {
