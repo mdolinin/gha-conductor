@@ -31,6 +31,7 @@ Probot 14 GitHub App (TypeScript ESM, Node 24 via `.nvmrc`, Postgres via `@datab
 - semantic-release on push to `main`: only `fix:`/`feat:`/`perf:` release (v1.22.x); `build:`/`ci:`/`chore:` don't. Squash-merge uses the PR title, so the PR title decides the release.
 - Dependabot PRs intentionally never release: prefix pinned to `build(deps)` in `.github/dependabot.yml`.
 - Dependabot auto-merge runs with `GITHUB_TOKEN`, so its merges trigger no Test/Release runs on `main` (by design).
+- `auto-merge.yml` uses `on: pull_request`: GitHub blocks `pull_request_target` on public repos by default (`startup_failure`, "workflow file issue"; the reason is only on the run page's annotation).
 - The `main` ruleset requires 1 approval; GitHub won't let you approve your own PR, so merge it with `gh pr merge <n> --squash --admin`.
 - Auto-merge often stalls or gets disabled when `main` moves; if a PR is `CLEAN` and approved, merge it directly with `gh pr merge <n> --squash`.
 - `publish.yaml` (multi-arch image to ghcr.io, tag `vX.Y.Z`) runs only on a published release, so Docker action bumps are untested until then.
