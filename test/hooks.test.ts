@@ -115,118 +115,146 @@ describe('gha hooks', () => {
         expect(findAllMock).toHaveBeenCalledTimes(1);
     });
 
-    it('find hooks to trigger, when matched files changed on pull request open', async () => {
-        const hook1 = {
-            repo_full_name: "repo_full_name",
-            branch: "baseBranch",
-            file_changes_matcher: "file1",
-            destination_branch_matcher: "baseBranch",
-            hook: "onPullRequest" as HookType,
-            hook_name: "hook_name",
-            path_to_gha_yaml: "namespace1/module1/.gha.yaml",
-            pipeline_unique_prefix: "pipeline_unique_prefix",
-            pipeline_name: "pipeline_name",
-            pipeline_ref: "pipeline_ref",
-            pipeline_params: {},
-            shared_params: {},
-            slash_command: undefined
-        };
-        const hook2 = {
-            repo_full_name: "repo_full_name",
-            branch: "baseBranch",
-            file_changes_matcher: "file2",
-            destination_branch_matcher: "baseBranch",
-            hook: "onPullRequest" as HookType,
-            hook_name: "hook_name",
-            path_to_gha_yaml: "namespace1/module1/.gha.yaml",
-            pipeline_unique_prefix: "pipeline_unique_prefix",
-            pipeline_name: "pipeline_name",
-            pipeline_ref: "pipeline_ref",
-            pipeline_params: {},
-            shared_params: {},
-            slash_command: undefined
-        };
-        const triggeredHookNames = await hooks.filterTriggeredHooks(
-            "repo_full_name", "onPullRequest", ["file1", "file2", "namespace1/module1/.gha.yaml"], "baseBranch",
-            {hooks: [hook1, hook2], hookFilesModified: new Set(["namespace1/module1/.gha.yaml"])});
-        expect(triggeredHookNames).toEqual(new Set([hook1]));
-        expect(findMock).toHaveBeenCalledWith(
-            {
-                repo_full_name: "repo_full_name",
-                branch: "baseBranch",
-                hook: "onPullRequest",
-                path_to_gha_yaml: expect.objectContaining({
-                    "__query": expect.anything(),
-                    "__special": {
-                        query: expect.anything(),
-                        type: "not",
-                    }
-                })
-
+    describe('an open PR runs only its base branch hooks', () => {
+        const hookFile = "namespace1/module1/.gha.yaml";
+        const prOctokit = (dispatch: any) => ({
+            rest: {
+                actions: {
+                    createWorkflowDispatch: dispatch,
+                    getWorkflow: vi.fn().mockResolvedValue({status: 200, data: {state: "active", path: ".github/workflows/build.yaml"}})
+                },
+                repos: {
+                    getContent: vi.fn().mockResolvedValue({
+                        status: 200,
+                        data: {content: Buffer.from(workflowYamlValid).toString('base64')}
+                    })
+                }
             }
-        );
-        expect(findAllMock).toHaveBeenCalledTimes(1);
-    });
-
-    it('find hooks to trigger, when the hooks file itself is the only file changed in the PR', async () => {
-        const hookFile = "namespaces/domain-a/projects/example-a/.gha-hooks.yaml";
-        const buildHook = {
-            repo_full_name: "repo_full_name",
-            branch: "",
-            file_changes_matcher: "namespaces/domain-a/projects/example-a/**",
+        });
+        const pull_request = {
+            merged: false,
+            number: 7,
+            head: {ref: "feature", sha: "head_sha"},
+            base: {
+                ref: "main", sha: "base_sha",
+                repo: {default_branch: "main", name: "repo_name", owner: {login: "owner_login"}}
+            }
+        };
+        // as stored for the base branch
+        const baseRow = (hook: HookType, extra: Record<string, unknown> = {}) => ({
+            repo_full_name: "owner_login/repo_name",
+            branch: "main",
+            file_changes_matcher: "namespace1/module1/**",
             destination_branch_matcher: null,
-            hook: "onPullRequest" as HookType,
+            hook,
             hook_name: "build",
             path_to_gha_yaml: hookFile,
-            pipeline_unique_prefix: "domain-a-example-a-build",
-            pipeline_name: "common-job",
-            pipeline_ref: undefined,
-            pipeline_params: {},
+            pipeline_unique_prefix: "namespace1-module1-build",
+            pipeline_name: "build",
+            pipeline_ref: null,
+            pipeline_params: {COMMAND: "build"},
             shared_params: {},
-            slash_command: undefined
-        };
-        const triggeredHooks = await hooks.filterTriggeredHooks(
-            "repo_full_name", "onPullRequest", [hookFile], "baseBranch",
-            {hooks: [buildHook], hookFilesModified: new Set([hookFile])});
-        expect(triggeredHooks).toEqual(new Set([buildHook]));
-    });
+            slash_command: null,
+            ...extra,
+        });
+        // the same hook as the PR's own edited hooks file defines it
+        const prHook = (hook: HookType, extra: Partial<GhaHook> = {}): GhaHook => ({
+            repo_full_name: "",
+            branch: "",
+            file_changes_matcher: "namespace1/module1/**",
+            destination_branch_matcher: null,
+            hook,
+            hook_name: "build",
+            path_to_gha_yaml: hookFile,
+            pipeline_unique_prefix: "namespace1-module1-build",
+            pipeline_name: "build",
+            pipeline_ref: "feature",
+            pipeline_params: {COMMAND: "publish apply"},
+            shared_params: {},
+            slash_command: undefined,
+            ...extra,
+        });
+        const changedInPR = (hooks: GhaHook[]) => ({hooks, hookFilesModified: new Set([hookFile])});
 
-    it('find hooks to trigger, when matched files changed on slash command received', async () => {
-        const hook = {
-            repo_full_name: "repo_full_name",
-            branch: "baseBranch",
-            file_changes_matcher: "file1",
-            destination_branch_matcher: "baseBranch",
-            hook: "onSlashCommand" as HookType,
-            hook_name: "hook_name",
-            path_to_gha_yaml: "namespace1/module1/.gha.yaml",
-            pipeline_unique_prefix: "pipeline_unique_prefix",
-            pipeline_name: "pipeline_name",
-            pipeline_ref: "pipeline_ref",
-            pipeline_params: {},
-            shared_params: {},
-            slash_command: 'validate'
-        };
-        const triggeredHookNames = await hooks.filterTriggeredHooks(
-            "repo_full_name", "onSlashCommand", ["file1", "file2", "namespace1/module1/.gha.yaml"], "baseBranch",
-            {hooks: [hook], hookFilesModified: new Set(["namespace1/module1/.gha.yaml"])}, 'validate');
-        expect(triggeredHookNames).toEqual(new Set([hook]));
-        expect(findMock).toHaveBeenCalledWith(
-            {
-                repo_full_name: "repo_full_name",
-                branch: "baseBranch",
-                hook: "onSlashCommand",
-                slash_command: 'validate',
-                path_to_gha_yaml: expect.objectContaining({
-                    "__query": expect.anything(),
-                    "__special": {
-                        query: expect.anything(),
-                        type: "not",
-                    }
-                })
-            }
-        );
-        expect(findAllMock).toHaveBeenCalledTimes(1);
+        it('a PR that edits its hooks file gets the base branch hooks; its changed command and ref are ignored', async () => {
+            findAllMock.mockResolvedValueOnce([baseRow("onPullRequest")]);
+            const triggered = await hooks.filterTriggeredHooks("owner_login/repo_name", "onPullRequest",
+                [hookFile, "namespace1/module1/src/main.ts"], "main", changedInPR([prHook("onPullRequest")]));
+            expect([...triggered]).toEqual([expect.objectContaining({
+                pipeline_params: {COMMAND: "build"},
+                pipeline_ref: undefined,
+                branch: "main",
+            })]);
+            // the base branch's hooks of the edited file are not excluded
+            expect(findMock).toHaveBeenCalledWith({repo_full_name: "owner_login/repo_name", branch: "main", hook: "onPullRequest"});
+
+            const dispatch = vi.fn().mockResolvedValue({status: 204});
+            // @ts-ignore
+            await hooks.runWorkflow(prOctokit(dispatch), pull_request, "opened", triggered, "merge_sha", 1);
+            expect(dispatch).toHaveBeenCalledTimes(1);
+            const {ref, inputs} = dispatch.mock.calls[0][0];
+            expect(ref).toBe("main");
+            expect(JSON.parse(inputs.SERIALIZED_VARIABLES).COMMAND).toBe("build");
+        });
+
+        it('a hook the PR adds to its hooks file does not run', async () => {
+            findAllMock.mockResolvedValueOnce([]);
+            const triggered = await hooks.filterTriggeredHooks("owner_login/repo_name", "onPullRequest",
+                [hookFile, "namespace1/module1/src/main.ts"], "main", changedInPR([prHook("onPullRequest", {pipeline_ref: undefined})]));
+            expect(triggered).toEqual(new Set());
+        });
+
+        it('a hook the PR removes from its hooks file still runs as defined on the base branch', async () => {
+            findAllMock.mockResolvedValueOnce([baseRow("onPullRequest")]);
+            const triggered = await hooks.filterTriggeredHooks("owner_login/repo_name", "onPullRequest",
+                ["namespace1/module1/src/main.ts"], "main", changedInPR([]));
+            expect([...triggered].map(h => h.pipeline_unique_prefix)).toEqual(["namespace1-module1-build"]);
+        });
+
+        it('onPullRequestClose ignores the PR hooks', async () => {
+            findAllMock.mockResolvedValueOnce([baseRow("onPullRequestClose")]);
+            const triggered = await hooks.filterTriggeredHooks("owner_login/repo_name", "onPullRequestClose",
+                [hookFile], "main", changedInPR([prHook("onPullRequestClose")]));
+            expect([...triggered]).toEqual([expect.objectContaining({pipeline_params: {COMMAND: "build"}, pipeline_ref: undefined})]);
+            expect(findMock).toHaveBeenCalledWith({repo_full_name: "owner_login/repo_name", branch: "main", hook: "onPullRequestClose"});
+        });
+
+        it('onSlashCommand ignores the PR hooks', async () => {
+            findAllMock.mockResolvedValueOnce([baseRow("onSlashCommand", {slash_command: "validate"})]);
+            const triggered = await hooks.filterTriggeredHooks("owner_login/repo_name", "onSlashCommand",
+                [hookFile], "main", changedInPR([prHook("onSlashCommand", {slash_command: "validate"})]), "validate");
+            expect([...triggered]).toEqual([expect.objectContaining({pipeline_params: {COMMAND: "build"}, pipeline_ref: undefined})]);
+            expect(findMock).toHaveBeenCalledWith({
+                repo_full_name: "owner_login/repo_name", branch: "main", hook: "onSlashCommand", slash_command: "validate"
+            });
+        });
+
+        it('a slash command only the PR defines does not run', async () => {
+            findAllMock.mockResolvedValueOnce([]);
+            const triggered = await hooks.filterTriggeredHooks("owner_login/repo_name", "onSlashCommand",
+                [hookFile], "main", changedInPR([prHook("onSlashCommand", {slash_command: "deploy"})]), "deploy");
+            expect(triggered).toEqual(new Set());
+        });
+
+        it('a PR that changes no hooks file keeps working unchanged', async () => {
+            findAllMock.mockResolvedValueOnce([baseRow("onPullRequest", {pipeline_ref: "release-tools"})]);
+            const triggered = await hooks.filterTriggeredHooks("owner_login/repo_name", "onPullRequest",
+                ["namespace1/module1/src/main.ts", "README.md"], "main", {hooks: [], hookFilesModified: new Set()});
+            expect([...triggered]).toEqual([expect.objectContaining({pipeline_params: {COMMAND: "build"}, pipeline_ref: "release-tools"})]);
+
+            const dispatch = vi.fn().mockResolvedValue({status: 204});
+            // @ts-ignore
+            await hooks.runWorkflow(prOctokit(dispatch), pull_request, "synchronize", triggered, "merge_sha", 1);
+            expect(dispatch.mock.calls[0][0].ref).toBe("release-tools");
+        });
+
+        it('a merged PR still uses its own (now merged) hooks for onBranchMerge', async () => {
+            findAllMock.mockResolvedValueOnce([]);
+            const merged = prHook("onBranchMerge", {destination_branch_matcher: "main", pipeline_ref: undefined});
+            const triggered = await hooks.filterTriggeredHooks("owner_login/repo_name", "onBranchMerge",
+                [hookFile], "main", changedInPR([merged]));
+            expect(triggered).toEqual(new Set([merged]));
+        });
     });
 
     it('should not find hooks to trigger, when matched files changed on slash command not received', async () => {

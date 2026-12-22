@@ -57,6 +57,15 @@ Currently, it supports the following events:
 It uses `.gha.yaml` files to define which workflows should be run for each event.
 Json schema for `.gha.yaml` files can be found in `schemas/gha_yaml_schema.json` directory.
 
+#### Hooks of a pull request come from its base branch
+
+`onPullRequest`, `onPullRequestClose` and `onSlashCommand` hooks always run as defined on the pull request's base branch.
+A pull request that changes a `.gha.yaml` file does not change what runs for it: hooks it adds, changes or removes
+(including `pipelineRef.ref`, `pipelineRef.name` and their params) take effect only once it is merged.
+gha-conductor still validates the changed files on `pr-status`, and reports them on an informational
+`pr-hooks-not-applied` check (conclusion `neutral`, never blocking).
+`onBranchMerge` hooks of a merged pull request use the merged files, which are now part of the base branch.
+
 Example of `.gha.yaml` file:
 
 ```yaml

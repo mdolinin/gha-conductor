@@ -127,8 +127,9 @@ export class Hooks {
     ): Promise<Set<GhaHook>> {
         this.log.info(`Filtering hooks for ${hookType} on branch ${baseBranch} in repo ${repo_full_name}`);
         const allHooks = new Map<string, GhaHook[]>();
-        const {hooks: hooksFromPR, hookFilesModified} = hooksChangedInPR;
         if (hookType === "onBranchMerge") {
+            // a merged PR's hooks files are now part of the base branch, so its own hooks take their place
+            const {hooks: hooksFromPR, hookFilesModified} = hooksChangedInPR;
             const mainHooks = await gha_hooks(db).find({
                 repo_full_name: repo_full_name,
                 branch: baseBranch,
@@ -143,24 +144,22 @@ export class Hooks {
                 this.log.error("Slash command hook type requires a slash command");
                 return new Set<GhaHook>();
             }
+            // an open PR's own hooks files are unreviewed: only the base branch's hooks run
             const mainHooks = await gha_hooks(db).find({
                 repo_full_name: repo_full_name,
                 branch: baseBranch,
                 hook: hookType,
                 slash_command: slashCommand,
-                path_to_gha_yaml: not(anyOf([...hookFilesModified])),
             }).all();
-            const prHooks = hooksFromPR.filter((hook) => hook.hook === hookType && hook.slash_command === slashCommand)
-            this.mergeHooksFromDbWithPRHooksByUniquePrefix(mainHooks, prHooks, allHooks);
+            this.mergeHooksFromDbWithPRHooksByUniquePrefix(mainHooks, [], allHooks);
         } else {
+            // an open PR's own hooks files are unreviewed: only the base branch's hooks run
             const mainHooks = await gha_hooks(db).find({
                 repo_full_name: repo_full_name,
                 branch: baseBranch,
                 hook: hookType,
-                path_to_gha_yaml: not(anyOf([...hookFilesModified])),
             }).all();
-            const prHooks = hooksFromPR.filter((hook) => hook.hook === hookType)
-            this.mergeHooksFromDbWithPRHooksByUniquePrefix(mainHooks, prHooks, allHooks);
+            this.mergeHooksFromDbWithPRHooksByUniquePrefix(mainHooks, [], allHooks);
         }
         const triggeredHooks = matchHooksByFiles(allHooks, files_changed, this.log);
         return triggeredHooks;

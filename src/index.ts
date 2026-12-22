@@ -613,6 +613,22 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
         return {mergeable, merge_commit_sha};
     }
 
+    /**
+     * An open PR's own hooks files are unreviewed, so its hooks always come from the base branch
+     * (see Hooks.filterTriggeredHooks). Logs and reports the hooks files it changes; a merged PR's are in use.
+     */
+    async function reportPRHooksNotApplied(octokit: InstanceType<typeof ProbotOctokit>, owner: string, repo: string,
+                                           pr: { number: number; head: { sha: string }; base: { ref: string } },
+                                           hookType: HookType, hookFilesModified: Set<string>): Promise<void> {
+        if (hookType === "onBranchMerge" || hookFilesModified.size === 0) {
+            return;
+        }
+        const files = [...hookFilesModified];
+        app.log.warn(`PR #${pr.number} in ${owner}/${repo} changes hooks files ${JSON.stringify(files)}; `
+            + `${hookType} hooks run as defined on base branch ${pr.base.ref}, the PR's changes are not applied`);
+        await checks.createPRHooksNotAppliedCheck(octokit, owner, repo, pr.head.sha, pr.base.ref, hookType, files);
+    }
+
     /** Informational onpush-replay check for onPush hooks changed in a PR that target its base branch. Never throws. */
     async function replayChangedOnPushHooks(octokit: InstanceType<typeof ProbotOctokit>, owner: string, repo: string,
                                             baseBranch: string, headSha: string, changedHooks: GhaHook[]): Promise<void> {
@@ -711,6 +727,7 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
                 return;
             }
             const hooksChangedInPR = await ghaLoader.loadGhaHooks(context.octokit, ghaHooksFileName, changedFilesResp);
+            await reportPRHooksNotApplied(context.octokit, owner, repo, pr, hookType, hooksChangedInPR.hookFilesModified);
             const triggeredHooks = await hooks.filterTriggeredHooks(repo_full_name, hookType, changedFiles, baseBranch, hooksChangedInPR);
             const workflowFileExtension = await getValueFromConfig(context, repo_full_name, "workflow_file_extension");
             const triggeredWorkflows = await hooks.runWorkflow(context.octokit, pr, context.payload.action, triggeredHooks, merge_commit_sha, prCheck.checkRunId, undefined, workflowFileExtension);
@@ -975,6 +992,7 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
             }
             const ghaHooksFileName = await getHooksFileNameFromConfig(context, repo_full_name);
             const hooksChangedInPR = await ghaLoader.loadGhaHooks(context.octokit, ghaHooksFileName, changedFilesResp);
+            await reportPRHooksNotApplied(context.octokit, owner, repo, pr, hookType, hooksChangedInPR.hookFilesModified);
             const baseBranch = pr.base.ref;
             const command = commandTokens[0]
             const triggeredHooks = await hooks.filterTriggeredHooks(repo_full_name, hookType, changedFiles, baseBranch, hooksChangedInPR, command);
