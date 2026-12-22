@@ -1,3 +1,10 @@
+## [1.25.5](https://github.com/mdolinin/gha-conductor/compare/v1.25.4...v1.25.5) (2026-12-22)
+
+
+### Bug Fixes
+
+* run an open pull request's hooks only as defined on its base branch ([#598](https://github.com/mdolinin/gha-conductor/issues/598)) ([ae0b7f2](https://github.com/mdolinin/gha-conductor/commit/ae0b7f2b9e5afad947599c3f9eba024c4afb58f5))
+
 ## [1.25.4](https://github.com/mdolinin/gha-conductor/compare/v1.25.3...v1.25.4) (2026-12-04)
 
 
