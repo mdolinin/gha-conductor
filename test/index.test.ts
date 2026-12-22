@@ -549,6 +549,72 @@ describe("gha-conductor app", () => {
         }, timeout);
     });
 
+    describe("hooks files changed in an open PR", () => {
+        const prRequests = (mergeable = true) => nock("https://api.github.com")
+            .post("/app/installations/44167724/access_tokens")
+            .reply(200, {token: "test", permissions: {pull_requests: "write"}})
+            .get("/repos/mdolinin/mono-repo-example/contents/.github%2Fgha-conductor-config.yaml")
+            .reply(200, "gha_hooks_file: .gha.yaml")
+            .get("/repos/mdolinin/mono-repo-example/pulls/27")
+            .reply(200, {mergeable, merge_commit_sha: "b2a4cf69f2f60bc8d91cd23dcd80bf571736dee8", base: {ref: "main"}})
+            .get("/repos/mdolinin/mono-repo-example/pulls/27/files")
+            .reply(200, [{filename: "namespace1/.gha.yaml"}, {filename: "namespace1/src/app.ts"}]);
+        const recordChecks = (scope: nock.Scope, created: any[]) => scope
+            .post("/repos/mdolinin/mono-repo-example/check-runs", (body: any) => {
+                created.push(body);
+                return true;
+            })
+            .reply(200, {id: 99});
+
+        it("reports them on a neutral pr-hooks-not-applied check and still evaluates the base branch hooks", async () => {
+            loadGhaHooksMock.mockResolvedValueOnce({hooks: [], hookFilesModified: new Set(["namespace1/.gha.yaml"])});
+            const created: any[] = [];
+            recordChecks(prRequests(), created);
+            await probot.receive({name: "pull_request", payload: pullRequestOpenedPayload});
+            const notices = created.filter(b => b.name === "pr-hooks-not-applied");
+            expect(notices).toHaveLength(1);
+            expect(notices[0]).toMatchObject({
+                head_sha: pullRequestOpenedPayload.pull_request.head.sha, status: "completed", conclusion: "neutral",
+            });
+            expect(notices[0].output.summary).toContain("`namespace1/.gha.yaml`");
+            expect(notices[0].output.summary).toContain("base branch `main`");
+            expect(filterTriggeredHooksMock).toHaveBeenCalledTimes(1);
+            expect(runWorkflowMock).toHaveBeenCalledTimes(1);
+            nock.cleanAll();
+        }, timeout);
+
+        it("creates no notice when the PR changes no hooks file", async () => {
+            const created: any[] = [];
+            recordChecks(prRequests(), created);
+            await probot.receive({name: "pull_request", payload: pullRequestOpenedPayload});
+            expect(created.filter(b => b.name === "pr-hooks-not-applied")).toHaveLength(0);
+            expect(runWorkflowMock).toHaveBeenCalledTimes(1);
+            nock.cleanAll();
+        }, timeout);
+
+        it("creates no notice for a merged PR, whose hooks files are now on the base branch", async () => {
+            loadGhaHooksMock.mockResolvedValueOnce({hooks: [], hookFilesModified: new Set(["namespace1/.gha.yaml"])});
+            const created: any[] = [];
+            recordChecks(nock("https://api.github.com")
+                .post("/app/installations/44167724/access_tokens")
+                .reply(200, {token: "test", permissions: {pull_requests: "write"}})
+                .get("/repos/mdolinin/mono-repo-example/contents/.github%2Fgha-conductor-config.yaml")
+                .reply(200, "gha_hooks_file: .gha.yaml")
+                .get("/repos/mdolinin/mono-repo-example/pulls/27/files")
+                .reply(200, [{filename: "namespace1/.gha.yaml"}]), created);
+            await probot.receive({
+                name: "pull_request", payload: {
+                    ...pullRequestOpenedPayload, action: "closed",
+                    pull_request: {...pullRequestOpenedPayload.pull_request, merged: true, merge_commit_sha: "b2a4cf69f2f60bc8d91cd23dcd80bf571736dee8"},
+                }
+            });
+            expect(created.filter(b => b.name === "pr-hooks-not-applied")).toHaveLength(0);
+            expect(filterTriggeredHooksMock).toHaveBeenCalledWith(expect.anything(), "onBranchMerge",
+                expect.anything(), "main", expect.anything());
+            nock.cleanAll();
+        }, timeout);
+    });
+
     it("when PR opened with not valid .gha.yaml files, create pr-status check with status failed and annotate failures in PR changes", async () => {
         const annotationsForCheck = [{
             annotation_level: "failure" as "failure" | "warning" | "notice",

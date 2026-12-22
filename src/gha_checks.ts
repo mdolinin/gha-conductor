@@ -36,7 +36,8 @@ export enum PRCheckName {
     PRClose = "pr-close",
     PRSlashCommand = "pr-slash-command",
     PushStatus = "push-status",
-    PushStatusDraft = "push-status (draft)"
+    PushStatusDraft = "push-status (draft)",
+    PRHooksNotApplied = "pr-hooks-not-applied"
 }
 
 export enum PRCheckAction {
@@ -260,6 +261,32 @@ export class GhaChecks {
             });
         } catch (error) {
             this.log.error(error, `Failed to create ${checkName} check for ${this.targetLabel(pull_request.number, pull_request.head.sha)}`);
+        }
+    }
+
+    /**
+     * Informational check on the PR head listing the hooks files the PR changes. Those changes are not used
+     * until the PR is merged: the PR's hooks always come from its base branch. Never throws.
+     */
+    async createPRHooksNotAppliedCheck(octokit: InstanceType<typeof ProbotOctokit>, owner: string, repo: string,
+                                       headSha: string, baseBranch: string, hookType: HookType, hookFiles: string[]) {
+        const files = [...hookFiles].sort();
+        try {
+            await octokit.rest.checks.create({
+                owner, repo,
+                name: PRCheckName.PRHooksNotApplied,
+                head_sha: headSha,
+                status: "completed",
+                conclusion: "neutral",
+                output: {
+                    title: "Hooks changes in this PR are not applied",
+                    summary: `This PR changes ${files.length} hooks file(s). ${hookType} hooks for this PR run as defined `
+                        + `on its base branch \`${baseBranch}\`; the changes apply once the PR is merged.\n\n`
+                        + files.map(f => `- \`${f}\``).join("\n"),
+                },
+            });
+        } catch (error) {
+            this.log.error(error, `Failed to create ${PRCheckName.PRHooksNotApplied} check for ${owner}/${repo}@${headSha}`);
         }
     }
 
