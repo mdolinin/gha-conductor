@@ -536,6 +536,13 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
             app.log.info(`No direct push hooks matched push ${after} to ${branch} in ${repoFullName}`);
             return;
         }
+        // the hooks come from the pushed branch itself, so they count only if that branch needs review to change
+        const trust = await baseBranchTrust.check(context.octokit, owner, repo, branch, payload.repository.default_branch);
+        if (!trust.trusted) {
+            app.log.warn(`Push ${after} to untrusted branch ${branch} in ${repoFullName} (${trust.reason}); `
+                + `no direct push hooks will be triggered`);
+            return;
+        }
         const target = {number: null, head: {sha: after}, base: {repo: {name: repo, owner: {login: owner}}}};
         const pushCheck = await checks.createPRCheck(context.octokit, target, "onBranchMerge", after, "push");
         if (pushCheck.checkRunId === 0) {
@@ -724,9 +731,8 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
             }
             const eventType = context.payload.action;
             const hookType = Hooks.mapEventTypeToHook(eventType, pr.merged ?? null);
-            // onBranchMerge runs what was merged into the base branch, so it needs no base trust check
-            if (hookType !== "onBranchMerge"
-                && !await isBaseBranchTrusted(context.octokit, owner, repo, pr, context.payload.repository.default_branch, hookType)) {
+            // onBranchMerge too: a merge into a base that needs no review merges unreviewed hooks, which would then run
+            if (!await isBaseBranchTrusted(context.octokit, owner, repo, pr, context.payload.repository.default_branch, hookType)) {
                 return;
             }
             let changedFilesResp = [];

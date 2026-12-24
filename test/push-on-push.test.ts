@@ -30,6 +30,9 @@ const REPO = "example-org/example-repo";
 const AFTER = pushOnPushPayload.after;
 const BEFORE = pushOnPushPayload.before;
 const ZERO = "0".repeat(40);
+// rulesets of the pushed branch agent/x: a direct push hook of a non-default branch runs only if it requires review
+const RULES_PATH = `/repos/${REPO}/rules/branches/agent%2Fx`;
+const REVIEW_RULE = {type: "pull_request", parameters: {required_approving_review_count: 1}};
 
 function onPushHook(over: Partial<GhaHook> = {}): GhaHook {
     return {
@@ -352,7 +355,8 @@ describe("trusted onPush triggers", () => {
         const direct = {...directHook(), branch: "agent/x", destination_branch_matcher: "agent/x"};
         findCandidateHooksMock.mockResolvedValue(new Map([[direct.pipeline_unique_prefix, [direct]]]));
         hasHooksForBranchMock.mockResolvedValue(false);
-        nockPush(null).get(`/repos/${REPO}/branches/main`).reply(200, {name: "main", commit: {sha: "d".repeat(40)}});
+        nockPush(null).get(`/repos/${REPO}/branches/main`).reply(200, {name: "main", commit: {sha: "d".repeat(40)}})
+            .get(RULES_PATH).query(true).reply(200, [REVIEW_RULE]);
         await probot.receive({name: "push", payload: {...clone(pushOnPushPayload), before: BEFORE}});
         expect(runWorkflowForContextMock).toHaveBeenCalledTimes(1);
         expect(loadAllGhaYamlForBranchIfNewMock).toHaveBeenCalledTimes(1);
@@ -530,7 +534,7 @@ describe("trusted onPush triggers", () => {
         const direct = {...directHook(), branch: "agent/x", destination_branch_matcher: "agent/x"};
         findCandidateHooksMock.mockResolvedValue(new Map([[direct.pipeline_unique_prefix, [direct]]]));
         hasHooksForBranchMock.mockRejectedValue(new Error("db down"));
-        nockPush(null);
+        nockPush(null).get(RULES_PATH).query(true).reply(200, [REVIEW_RULE]);
         const payload = {...clone(pushOnPushPayload), before: BEFORE};
         await expect(probot.receive({name: "push", payload})).resolves.toBeUndefined();
         expect(findCandidateHooksMock).toHaveBeenCalledWith(REPO, "agent/x", "agent-bot");
@@ -538,6 +542,17 @@ describe("trusted onPush triggers", () => {
         expect(runWorkflowForContextMock).toHaveBeenCalledTimes(1);
         expect(triggeredOf(0)).toStrictEqual([direct]);
         expect((runWorkflowForContextMock.mock.calls[0][1] as DispatchContext).hookConfig).toBeUndefined();
+    }, timeout);
+
+    it("runs no direct push hooks of a non-default branch that does not require review", async () => {
+        const direct = {...directHook(), branch: "agent/x", destination_branch_matcher: "agent/x"};
+        findCandidateHooksMock.mockResolvedValue(new Map([[direct.pipeline_unique_prefix, [direct]]]));
+        const mock = nockPush(null)
+            .get(RULES_PATH).query(true).reply(200, [])
+            .get(`/repos/${REPO}/branches/agent%2Fx/protection`).reply(404, {message: "Branch not protected"});
+        await probot.receive({name: "push", payload: {...clone(pushOnPushPayload), before: BEFORE}});
+        expect(mock.pendingMocks()).toStrictEqual([]);
+        expect(runWorkflowForContextMock).not.toHaveBeenCalled();
     }, timeout);
 });
 

@@ -13,12 +13,20 @@ function httpStatus(error: unknown): number | undefined {
     return typeof status === "number" ? status : undefined;
 }
 
+/** GitHub's 403 when the app lacks a permission, as opposed to a rate limit or an outage. */
+function isMissingPermission(error: unknown): boolean {
+    const message = (error as { message?: unknown } | null)?.message;
+    return httpStatus(error) === 403 && typeof message === "string"
+        && message.includes("Resource not accessible by integration");
+}
+
 /**
  * Decides whether a pull request's base branch is trusted to define the hooks that run for it.
  * A PR can target any branch its author can push to, so a base branch's cached hooks are only as
  * reviewed as that branch: it is trusted if it is the repository's default branch, or if a pull request
  * with at least one approving review is required to change it (an active ruleset, or classic branch protection).
- * Fails closed: an API error makes the base untrusted. Definitive answers are cached for a short time.
+ * Fails closed: an API error makes the base untrusted. Definitive answers (including a missing Administration
+ * permission for classic branch protection) are cached for a short time; other errors are not.
  */
 export class BaseBranchTrustChecker {
     private readonly log: Logger;
@@ -76,6 +84,13 @@ export class BaseBranchTrustChecker {
         } catch (error) {
             if (httpStatus(error) === 404) {
                 return {trusted: false, reason: "it does not require pull request review"};
+            }
+            if (isMissingPermission(error)) {
+                // a lasting answer, so it is cached and logged once per TTL rather than as an error on every event
+                this.log.warn(`Cannot read branch protection of ${branch} in ${owner}/${repo}: the app lacks the `
+                    + `Administration (read) permission; only rulesets count for it`);
+                return {trusted: false, reason: "no ruleset requires pull request review, and its branch protection "
+                        + "cannot be read without the Administration (read) permission"};
             }
             this.log.error(error, `Failed to read branch protection for branch ${branch} in ${owner}/${repo}`);
             return undefined;

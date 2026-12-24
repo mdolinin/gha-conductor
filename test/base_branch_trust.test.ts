@@ -64,10 +64,23 @@ describe("BaseBranchTrustChecker", () => {
         expect(logMock.error).toHaveBeenCalled();
     });
 
-    it("fails closed when branch protection cannot be read (e.g. no Administration permission)", async () => {
+    it("fails closed when branch protection cannot be read", async () => {
         getBranchProtection.mockRejectedValue(httpError(403));
         expect(await checker.check(octokit, "o", "r", "release-1", "main"))
             .toEqual({trusted: false, reason: "its protection could not be read"});
+        expect(logMock.error).toHaveBeenCalled();
+    });
+
+    it("treats a missing Administration permission as untrusted, caches it and logs a warning", async () => {
+        getBranchProtection.mockRejectedValue(Object.assign(httpError(403),
+            {message: "Resource not accessible by integration"}));
+        const result = await checker.check(octokit, "o", "r", "release-1", "main");
+        expect(result.trusted).toBe(false);
+        expect(result.reason).toContain("Administration (read) permission");
+        expect(logMock.warn).toHaveBeenCalledTimes(1);
+        expect(logMock.error).not.toHaveBeenCalled();
+        await checker.check(octokit, "o", "r", "release-1", "main");
+        expect(getBranchProtection).toHaveBeenCalledTimes(1);
     });
 
     it("caches an answer until the TTL expires", async () => {

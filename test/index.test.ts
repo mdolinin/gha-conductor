@@ -717,24 +717,42 @@ describe("gha-conductor app", () => {
             expect(scope.pendingMocks()).toStrictEqual([]);
         }, timeout);
 
-        it("still runs onBranchMerge hooks of a PR merged into an unprotected base", async () => {
+        const mergedInto = (base: string) => {
+            const payload = prOnBase(base, "closed");
+            return {
+                ...payload,
+                pull_request: {...payload.pull_request, merged: true, merge_commit_sha: "b2a4cf69f2f60bc8d91cd23dcd80bf571736dee8"},
+            };
+        };
+        const mergeRequests = () => nock(API)
+            .post("/app/installations/44167724/access_tokens")
+            .reply(200, {token: "test", permissions: {pull_requests: "write"}})
+            .get(`${REPO}/contents/.github%2Fgha-conductor-config.yaml`)
+            .reply(200, "gha_hooks_file: .gha.yaml");
+
+        it("runs no onBranchMerge hooks of a PR merged into an unprotected base", async () => {
             const created: any[] = [];
-            recordChecks(nock(API)
-                .post("/app/installations/44167724/access_tokens")
-                .reply(200, {token: "test", permissions: {pull_requests: "write"}})
-                .get(`${REPO}/contents/.github%2Fgha-conductor-config.yaml`)
-                .reply(200, "gha_hooks_file: .gha.yaml")
+            const scope = recordChecks(mergeRequests()
+                .get(`${REPO}/rules/branches/feature-base`).query(true).reply(200, [])
+                .get(`${REPO}/branches/feature-base/protection`).reply(404, {message: "Branch not protected"}), created);
+            await probot.receive({name: "pull_request", payload: mergedInto("feature-base")});
+            expect(untrustedNotices(created)).toHaveLength(1);
+            expect(untrustedNotices(created)[0].output.summary).toContain("No onBranchMerge hooks run");
+            expect(filterTriggeredHooksMock).not.toHaveBeenCalled();
+            expect(runWorkflowMock).not.toHaveBeenCalled();
+            expect(scope.pendingMocks()).toStrictEqual([]);
+        }, timeout);
+
+        it("runs the onBranchMerge hooks of a PR merged into a base whose ruleset requires review", async () => {
+            const created: any[] = [];
+            recordChecks(mergeRequests()
+                .get(`${REPO}/rules/branches/release-1`).query(true)
+                .reply(200, [{type: "pull_request", parameters: {required_approving_review_count: 1}}])
                 .get(`${REPO}/pulls/27/files`).reply(200, [{filename: "test.sh"}]), created);
-            const payload = prOnBase("feature-base", "closed");
-            await probot.receive({
-                name: "pull_request", payload: {
-                    ...payload,
-                    pull_request: {...payload.pull_request, merged: true, merge_commit_sha: "b2a4cf69f2f60bc8d91cd23dcd80bf571736dee8"},
-                }
-            });
+            await probot.receive({name: "pull_request", payload: mergedInto("release-1")});
             expect(untrustedNotices(created)).toHaveLength(0);
             expect(filterTriggeredHooksMock).toHaveBeenCalledWith(expect.anything(), "onBranchMerge",
-                expect.anything(), "feature-base", expect.anything());
+                expect.anything(), "release-1", expect.anything());
         }, timeout);
 
         it("runs no slash command hooks for an unprotected non-default base", async () => {

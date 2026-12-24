@@ -81,10 +81,12 @@ A pull request can target any branch, including one that nobody reviews. So `onP
 
 For any other base branch, no hooks of those types run. gha-conductor reports this on an informational
 `pr-hooks-untrusted-base` check (conclusion `neutral`, never blocking) that names the base branch and the reason, and logs a warning.
-A slash command on such a pull request gets a reply instead of runs. `onBranchMerge` and `onPush` hooks are not affected.
+A slash command on such a pull request gets a reply instead of runs. Merging into such a branch runs no `onBranchMerge`
+hooks either, because a merge that needs no review would otherwise run unreviewed hooks. `onPush` hooks are not affected.
 
 The protection lookup is cached for 60 seconds per branch. It fails closed: if gha-conductor cannot read a branch's
-rulesets or branch protection, that base branch is untrusted (and the error is logged).
+rulesets or branch protection, that base branch is untrusted (and the error is logged). A missing `Administration`
+permission is not an error: only rulesets then count for that branch.
 
 Permissions: rulesets are read with the `Metadata` (read) permission that every GitHub App has.
 Classic branch protection can only be read with the `Administration` (read) repository permission. Grant it only if
@@ -255,6 +257,8 @@ An invalid `directPush` is reported as an annotation on the PR check. When hooks
 
 Behavior to be aware of:
 
+- On a branch other than the default branch, direct push hooks run only if that branch is trusted, as for pull request
+  base branches (see [Only trusted base branches define a pull request's hooks](#only-trusted-base-branches-define-a-pull-requests-hooks)).
 - Whether a push is allowed is decided from the hook config as it was **before** the push.
   A change made in a direct push, such as adding a pusher or widening the files, takes effect from the next push.
   The workflow file extension is read before the hooks are reloaded, from the cached app config; when that cache is cold, it comes from the default branch.
