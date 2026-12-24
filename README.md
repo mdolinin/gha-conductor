@@ -88,6 +88,10 @@ The protection lookup is cached for 60 seconds per branch. It fails closed: if g
 rulesets or branch protection, that base branch is untrusted (and the error is logged). A missing `Administration`
 permission is not an error: only rulesets then count for that branch.
 
+Known limit: bypass actors are not considered. A branch counts as trusted when its ruleset or branch protection requires
+review, even if the pull request's author is on that ruleset's bypass list or is an admin and "Do not allow bypassing the
+above settings" is off. Keep bypass lists of trusted base branches as short as those of the default branch.
+
 Permissions: rulesets are read with the `Metadata` (read) permission that every GitHub App has.
 Classic branch protection can only be read with the `Administration` (read) repository permission. Grant it only if
 you protect non-default base branches with classic branch protection instead of rulesets; without it those branches are untrusted.
