@@ -7,6 +7,7 @@ import {OnPush, PushCandidate} from "./on_push.js";
 import {PushReplay} from "./push_replay.js";
 import {couldFire, type PushFacts} from "./push_conditions.js";
 import {GhaChecks, PRCheckAction, PRCheckName} from "./gha_checks.js";
+import {BaseBranchTrustChecker} from "./base_branch_trust.js";
 import type {components as webhooks} from "@octokit/openapi-webhooks-types";
 import {minimatch} from "minimatch";
 import {inspect} from "node:util";
@@ -71,6 +72,7 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
     const directPush = new DirectPush(app.log);
     const onPush = new OnPush(app.log);
     const pushReplay = new PushReplay(app.log);
+    const baseBranchTrust = new BaseBranchTrustChecker(app.log);
     const configs = new Map<string, any>();
 
     async function getValueFromConfig(context: ConfigContext, repo_full_name: string, key: string, reload: boolean = false): Promise<string> {
@@ -534,6 +536,13 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
             app.log.info(`No direct push hooks matched push ${after} to ${branch} in ${repoFullName}`);
             return;
         }
+        // the hooks come from the pushed branch itself, so they count only if that branch needs review to change
+        const trust = await baseBranchTrust.check(context.octokit, owner, repo, branch, payload.repository.default_branch);
+        if (!trust.trusted) {
+            app.log.warn(`Push ${after} to untrusted branch ${branch} in ${repoFullName} (${trust.reason}); `
+                + `no direct push hooks will be triggered`);
+            return;
+        }
         const target = {number: null, head: {sha: after}, base: {repo: {name: repo, owner: {login: owner}}}};
         const pushCheck = await checks.createPRCheck(context.octokit, target, "onBranchMerge", after, "push");
         if (pushCheck.checkRunId === 0) {
@@ -629,6 +638,25 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
         await checks.createPRHooksNotAppliedCheck(octokit, owner, repo, pr.head.sha, pr.base.ref, hookType, files);
     }
 
+    /**
+     * A PR can target any branch its author can push to, so its base branch's hooks are used only if that branch is
+     * the default branch or requires PR review (see BaseBranchTrustChecker). Otherwise logs, posts a neutral
+     * pr-hooks-untrusted-base check and returns false: no hooks of this hook type run for the PR.
+     */
+    async function isBaseBranchTrusted(octokit: InstanceType<typeof ProbotOctokit>, owner: string, repo: string,
+                                       pr: { number: number; head: { sha: string }; base: { ref: string } },
+                                       defaultBranch: string, hookType: HookType): Promise<boolean> {
+        const {trusted, reason} = await baseBranchTrust.check(octokit, owner, repo, pr.base.ref, defaultBranch);
+        if (trusted) {
+            app.log.debug(`Base branch ${pr.base.ref} of PR #${pr.number} in ${owner}/${repo} is trusted: ${reason}`);
+            return true;
+        }
+        app.log.warn(`PR #${pr.number} in ${owner}/${repo} targets untrusted base branch ${pr.base.ref} (${reason}); `
+            + `no ${hookType} hooks will be triggered`);
+        await checks.createPRHooksUntrustedBaseCheck(octokit, owner, repo, pr.head.sha, pr.base.ref, hookType, reason);
+        return false;
+    }
+
     /** Informational onpush-replay check for onPush hooks changed in a PR that target its base branch. Never throws. */
     async function replayChangedOnPushHooks(octokit: InstanceType<typeof ProbotOctokit>, owner: string, repo: string,
                                             baseBranch: string, headSha: string, changedHooks: GhaHook[]): Promise<void> {
@@ -703,6 +731,10 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
             }
             const eventType = context.payload.action;
             const hookType = Hooks.mapEventTypeToHook(eventType, pr.merged ?? null);
+            // onBranchMerge too: a merge into a base that needs no review merges unreviewed hooks, which would then run
+            if (!await isBaseBranchTrusted(context.octokit, owner, repo, pr, context.payload.repository.default_branch, hookType)) {
+                return;
+            }
             let changedFilesResp = [];
             try {
                 changedFilesResp = await context.octokit.paginate(context.octokit.rest.pulls.listFiles, {
@@ -985,6 +1017,11 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
                 merge_commit_sha = pr.head.sha;
             }
             const hookType = "onSlashCommand"
+            if (!await isBaseBranchTrusted(context.octokit, owner, repo, pr, context.payload.repository.default_branch, hookType)) {
+                await reply.replyToCommentWithReactionAndComment(context,
+                    `No pipelines triggered: base branch \`${pr.base.ref}\` is untrusted. See the pr-hooks-untrusted-base check.`, 'confused');
+                return;
+            }
             const prCheck = await checks.createPRCheck(context.octokit, pr, hookType, merge_commit_sha);
             if (prCheck.checkRunId === 0) {
                 app.log.warn(`Failed to create PR check for ${hookType} in repo ${repo_full_name} for PR ${prNumber}`);

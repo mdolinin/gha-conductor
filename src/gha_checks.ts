@@ -37,7 +37,8 @@ export enum PRCheckName {
     PRSlashCommand = "pr-slash-command",
     PushStatus = "push-status",
     PushStatusDraft = "push-status (draft)",
-    PRHooksNotApplied = "pr-hooks-not-applied"
+    PRHooksNotApplied = "pr-hooks-not-applied",
+    PRHooksUntrustedBase = "pr-hooks-untrusted-base"
 }
 
 export enum PRCheckAction {
@@ -287,6 +288,31 @@ export class GhaChecks {
             });
         } catch (error) {
             this.log.error(error, `Failed to create ${PRCheckName.PRHooksNotApplied} check for ${owner}/${repo}@${headSha}`);
+        }
+    }
+
+    /**
+     * Informational check on the PR head: its base branch is not trusted to define hooks (not the default branch,
+     * and no pull request review is required to change it), so none of its hooks run for this PR. Never throws.
+     */
+    async createPRHooksUntrustedBaseCheck(octokit: InstanceType<typeof ProbotOctokit>, owner: string, repo: string,
+                                          headSha: string, baseBranch: string, hookType: HookType, reason: string) {
+        try {
+            await octokit.rest.checks.create({
+                owner, repo,
+                name: PRCheckName.PRHooksUntrustedBase,
+                head_sha: headSha,
+                status: "completed",
+                conclusion: "neutral",
+                output: {
+                    title: "Untrusted base branch: no hooks run",
+                    summary: `No ${hookType} hooks run for this PR: its base branch \`${baseBranch}\` is untrusted `
+                        + `because ${reason}. Hooks of a pull request run only when its base branch is the `
+                        + `repository's default branch or requires pull request review (branch protection or a ruleset).`,
+                },
+            });
+        } catch (error) {
+            this.log.error(error, `Failed to create ${PRCheckName.PRHooksUntrustedBase} check for ${owner}/${repo}@${headSha}`);
         }
     }
 
