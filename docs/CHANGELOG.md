@@ -1,3 +1,10 @@
+## [1.25.6](https://github.com/mdolinin/gha-conductor/compare/v1.25.5...v1.25.6) (2026-12-24)
+
+
+### Bug Fixes
+
+* run pull request hooks only from trusted base branches ([#607](https://github.com/mdolinin/gha-conductor/issues/607)) ([3282036](https://github.com/mdolinin/gha-conductor/commit/32820366c653626a2e780912e41fad6618beb4e5))
+
 ## [1.25.5](https://github.com/mdolinin/gha-conductor/compare/v1.25.4...v1.25.5) (2026-12-22)
 
 
