@@ -7,6 +7,7 @@ import {GhaWorkflowRuns} from "./__generated__/index.js";
 import {anyOf, not} from "@databases/pg-typed";
 import type {HookConfig, TriggeredWorkflow} from "./hooks.js";
 import type {TriggerEvent} from "./gha_loader.js";
+import {githubId} from "./github_ids.js";
 
 type CheckRunRerequestedEvent = webhooks["schemas"]["webhook-check-run-rerequested"];
 type WorkflowJobCompletedEvent = webhooks["schemas"]["webhook-workflow-job-completed"];
@@ -198,7 +199,7 @@ export class GhaChecks {
         let checkRunId = 0;
         try {
             const resp = await octokit.rest.checks.create(params);
-            checkRunId = resp.data.id;
+            checkRunId = githubId(resp.data.id);
             checkRunUrl = this.checksUrl(pull_request.base.repo.owner.login, pull_request.base.repo.name, pull_request.number, checkRunId);
             this.log.info(`${checkName} check with id ${checkRunId} for ${label} created`);
         } catch (error) {
@@ -251,14 +252,15 @@ export class GhaChecks {
         try {
             const resp = await octokit.rest.checks.create(params);
             const check = resp.data;
+            const checkId = githubId(check.id);
             const repoFullName = `${pull_request.base.repo.owner.login}/${pull_request.base.repo.name}`;
             await gha_workflow_runs(db).update({
                 pipeline_run_name: erroredWorkflow.name,
                 repo_full_name: repoFullName
             }, {
                 status: check.status,
-                check_run_id: check.id,
-                workflow_run_url: this.checksUrl(pull_request.base.repo.owner.login, pull_request.base.repo.name, pull_request.number, check.id)
+                check_run_id: checkId,
+                workflow_run_url: this.checksUrl(pull_request.base.repo.owner.login, pull_request.base.repo.name, pull_request.number, checkId)
             });
         } catch (error) {
             this.log.error(error, `Failed to create ${checkName} check for ${this.targetLabel(pull_request.number, pull_request.head.sha)}`);
@@ -348,7 +350,7 @@ export class GhaChecks {
         };
         try {
             const resp = await octokit.rest.checks.update(params);
-            const checkRunId = resp.data.id;
+            const checkRunId = githubId(resp.data.id);
             this.log.info(`${prCheck.checkName} check with id ${checkRunId} for ${this.targetLabel(pull_request.number, pull_request.head.sha)} created`);
         } catch (error) {
             this.log.error(error, `Failed to create ${prCheck.checkName} check for ${this.targetLabel(pull_request.number, pull_request.head.sha)}`);
@@ -388,7 +390,7 @@ export class GhaChecks {
         };
         try {
             const resp = await octokit.rest.checks.update(params);
-            const checkRunId = resp.data.id;
+            const checkRunId = githubId(resp.data.id);
             this.log.info(`${prCheck.checkName} check with id ${checkRunId} for ${this.targetLabel(pull_request.number, pull_request.head.sha)} created`);
         } catch (error) {
             this.log.error(error, `Failed to create ${prCheck.checkName} check for ${this.targetLabel(pull_request.number, pull_request.head.sha)}`);
@@ -446,7 +448,7 @@ export class GhaChecks {
         };
         try {
             const resp = await octokit.rest.checks.update(params);
-            const checkRunId = resp.data.id;
+            const checkRunId = githubId(resp.data.id);
             this.log.info(`${prCheck.checkName} check with id ${checkRunId} for ${this.targetLabel(pull_request.number, pull_request.head.sha)} created`);
             await gha_workflow_runs(db).update({
                 ...(pull_request.number !== null ? {pr_number: pull_request.number} : {}),
@@ -498,7 +500,7 @@ export class GhaChecks {
         };
         try {
             const resp = await octokit.rest.checks.update(params);
-            const checkRunId = resp.data.id;
+            const checkRunId = githubId(resp.data.id);
             this.log.info(`Updated ${prCheck.checkName} check with id ${checkRunId} for ${this.targetLabel(pull_request.number, pull_request.head.sha)} in progress`);
         } catch (error) {
             this.log.error(error, `Failed to create ${prCheck.checkName} check for ${this.targetLabel(pull_request.number, pull_request.head.sha)}`);
@@ -567,7 +569,7 @@ export class GhaChecks {
                 workflow_run_id: run.runId,
                 workflow_job_id: run.jobId ?? workflowRun.workflow_job_id,
                 status: check.status,
-                check_run_id: check.id,
+                check_run_id: githubId(check.id),
                 workflow_run_url: check.details_url
             };
             // by primary key: other records may share this pipeline_run_name (see findWorkflowRunWithFallback)
@@ -1091,7 +1093,7 @@ export class GhaChecks {
         };
         try {
             const resp = await octokit.rest.checks.create(params);
-            const newPRcheckRunId = resp.data.id;
+            const newPRcheckRunId = githubId(resp.data.id);
             this.log.info(`${checkName} check with id ${newPRcheckRunId} for ${this.targetLabel(prRelatedWorkflowRun.pr_number, prRelatedWorkflowRun.head_sha)} created`);
             await gha_workflow_runs(db).update({pr_check_id: pr_check_id}, {
                 pr_check_id: newPRcheckRunId,
@@ -1307,6 +1309,7 @@ export class GhaChecks {
             this.log.error(e, `Failed to get check runs for commit ${sha} in ${owner}/${repo}`);
             return undefined;
         }
-        return checkRuns.find((checkRun) => checkRun.name === PRCheckName.PRStatus)?.id;
+        const id = checkRuns.find((checkRun) => checkRun.name === PRCheckName.PRStatus)?.id;
+        return id === undefined ? undefined : githubId(id);
     }
 }

@@ -8,6 +8,8 @@ import {PushReplay} from "./push_replay.js";
 import {couldFire, type PushFacts} from "./push_conditions.js";
 import {GhaChecks, PRCheckAction, PRCheckName} from "./gha_checks.js";
 import {BaseBranchTrustChecker} from "./base_branch_trust.js";
+import {githubId} from "./github_ids.js";
+import type {IncomingMessage, ServerResponse} from "node:http";
 import type {components as webhooks} from "@octokit/openapi-webhooks-types";
 import {minimatch} from "minimatch";
 import {inspect} from "node:util";
@@ -54,7 +56,7 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
     // tests) probot's addHandler throws "No server instance", so the health route is simply skipped.
     const healthBody = JSON.stringify({healthy: true, version: readAppVersion(cwd)});
     try {
-        addHandler((req, res) => {
+        addHandler((req: IncomingMessage, res: ServerResponse) => {
             if (req.method === "GET" && req.url?.split("?")[0] === "/api/health") {
                 res.writeHead(200, {"content-type": "application/json"}).end(healthBody);
                 return true;
@@ -887,7 +889,7 @@ export default (app: Probot, {addHandler, cwd = process.cwd()}: ApplicationFunct
             for (const checkRun of checkRuns) {
                 if ((<any>Object).values(PRCheckName).includes(checkRun.name)) {
                     await checks.triggerReRunPRCheck(context.octokit, {
-                        check_run_id: checkRun.id,
+                        check_run_id: githubId(checkRun.id),
                         owner: context.payload.repository.owner.login,
                         repo: context.payload.repository.name,
                         requested_action_identifier: PRCheckAction.ReRun
