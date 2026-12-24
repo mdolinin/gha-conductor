@@ -615,6 +615,172 @@ describe("gha-conductor app", () => {
         }, timeout);
     });
 
+    describe("base branch trust", () => {
+        const API = "https://api.github.com";
+        const REPO = "/repos/mdolinin/mono-repo-example";
+        const prOnBase = (base: string, action = "opened") => ({
+            ...pullRequestOpenedPayload, action,
+            pull_request: {
+                ...pullRequestOpenedPayload.pull_request,
+                base: {...pullRequestOpenedPayload.pull_request.base, ref: base},
+            },
+        });
+        const prRequests = () => nock(API)
+            .post("/app/installations/44167724/access_tokens")
+            .reply(200, {token: "test", permissions: {pull_requests: "write"}})
+            .get(`${REPO}/contents/.github%2Fgha-conductor-config.yaml`)
+            .reply(200, "gha_hooks_file: .gha.yaml")
+            .get(`${REPO}/pulls/27`)
+            .reply(200, {mergeable: true, merge_commit_sha: "b2a4cf69f2f60bc8d91cd23dcd80bf571736dee8"});
+        const recordChecks = (scope: nock.Scope, created: any[]) => scope
+            .post(`${REPO}/check-runs`, (body: any) => {
+                if (body?.name !== undefined) {
+                    created.push(body);
+                }
+                return true;
+            })
+            .optionally()
+            .reply(200, {id: 99});
+        const untrustedNotices = (created: any[]) => created.filter(b => b.name === "pr-hooks-untrusted-base");
+
+        it("dispatches nothing for an unprotected non-default base and posts a neutral notice", async () => {
+            const created: any[] = [];
+            const scope = recordChecks(prRequests()
+                .get(`${REPO}/rules/branches/feature-base`).query(true).reply(200, [])
+                .get(`${REPO}/branches/feature-base/protection`).reply(404, {message: "Branch not protected"}), created);
+            await probot.receive({name: "pull_request", payload: prOnBase("feature-base")});
+            const notices = untrustedNotices(created);
+            expect(notices).toHaveLength(1);
+            expect(notices[0]).toMatchObject({
+                head_sha: pullRequestOpenedPayload.pull_request.head.sha, status: "completed", conclusion: "neutral",
+            });
+            expect(notices[0].output.summary).toContain("base branch `feature-base` is untrusted");
+            expect(createPRCheckMock).not.toHaveBeenCalled();
+            expect(filterTriggeredHooksMock).not.toHaveBeenCalled();
+            expect(runWorkflowMock).not.toHaveBeenCalled();
+            expect(scope.pendingMocks()).toStrictEqual([]);
+        }, timeout);
+
+        it("dispatches nothing for an unprotected non-default base when the PR is closed unmerged", async () => {
+            const created: any[] = [];
+            recordChecks(prRequests()
+                .get(`${REPO}/rules/branches/feature-base`).query(true).reply(200, [])
+                .get(`${REPO}/branches/feature-base/protection`).reply(404, {message: "Branch not protected"}), created);
+            await probot.receive({name: "pull_request", payload: prOnBase("feature-base", "closed")});
+            expect(untrustedNotices(created)).toHaveLength(1);
+            expect(runWorkflowMock).not.toHaveBeenCalled();
+        }, timeout);
+
+        it("treats the base as untrusted when its protection cannot be read", async () => {
+            const created: any[] = [];
+            recordChecks(prRequests()
+                .get(`${REPO}/rules/branches/release-1`).query(true).reply(500, {message: "boom"}), created);
+            await probot.receive({name: "pull_request", payload: prOnBase("release-1")});
+            expect(untrustedNotices(created)).toHaveLength(1);
+            expect(untrustedNotices(created)[0].output.summary).toContain("could not be read");
+            expect(runWorkflowMock).not.toHaveBeenCalled();
+        }, timeout);
+
+        it("runs the hooks of a non-default base whose ruleset requires review", async () => {
+            const created: any[] = [];
+            const scope = recordChecks(prRequests()
+                .get(`${REPO}/rules/branches/release-1`).query(true)
+                .reply(200, [{type: "pull_request", parameters: {required_approving_review_count: 1}}])
+                .get(`${REPO}/pulls/27/files`).reply(200, [{filename: "test.sh"}]), created);
+            await probot.receive({name: "pull_request", payload: prOnBase("release-1")});
+            expect(untrustedNotices(created)).toHaveLength(0);
+            expect(filterTriggeredHooksMock).toHaveBeenCalledWith(expect.anything(), "onPullRequest",
+                ["test.sh"], "release-1", expect.anything());
+            expect(runWorkflowMock).toHaveBeenCalledTimes(1);
+            expect(scope.pendingMocks()).toStrictEqual([]);
+        }, timeout);
+
+        it("runs the hooks of a non-default base whose branch protection requires review", async () => {
+            const created: any[] = [];
+            recordChecks(prRequests()
+                .get(`${REPO}/rules/branches/release-1`).query(true).reply(200, [])
+                .get(`${REPO}/branches/release-1/protection`)
+                .reply(200, {required_pull_request_reviews: {required_approving_review_count: 1}})
+                .get(`${REPO}/pulls/27/files`).reply(200, [{filename: "test.sh"}]), created);
+            await probot.receive({name: "pull_request", payload: prOnBase("release-1")});
+            expect(untrustedNotices(created)).toHaveLength(0);
+            expect(runWorkflowMock).toHaveBeenCalledTimes(1);
+        }, timeout);
+
+        it("runs the hooks of the default base without a protection lookup", async () => {
+            const created: any[] = [];
+            const scope = recordChecks(prRequests()
+                .get(`${REPO}/pulls/27/files`).reply(200, [{filename: "test.sh"}]), created);
+            await probot.receive({name: "pull_request", payload: prOnBase("main")});
+            expect(untrustedNotices(created)).toHaveLength(0);
+            expect(runWorkflowMock).toHaveBeenCalledTimes(1);
+            expect(scope.pendingMocks()).toStrictEqual([]);
+        }, timeout);
+
+        it("still runs onBranchMerge hooks of a PR merged into an unprotected base", async () => {
+            const created: any[] = [];
+            recordChecks(nock(API)
+                .post("/app/installations/44167724/access_tokens")
+                .reply(200, {token: "test", permissions: {pull_requests: "write"}})
+                .get(`${REPO}/contents/.github%2Fgha-conductor-config.yaml`)
+                .reply(200, "gha_hooks_file: .gha.yaml")
+                .get(`${REPO}/pulls/27/files`).reply(200, [{filename: "test.sh"}]), created);
+            const payload = prOnBase("feature-base", "closed");
+            await probot.receive({
+                name: "pull_request", payload: {
+                    ...payload,
+                    pull_request: {...payload.pull_request, merged: true, merge_commit_sha: "b2a4cf69f2f60bc8d91cd23dcd80bf571736dee8"},
+                }
+            });
+            expect(untrustedNotices(created)).toHaveLength(0);
+            expect(filterTriggeredHooksMock).toHaveBeenCalledWith(expect.anything(), "onBranchMerge",
+                expect.anything(), "feature-base", expect.anything());
+        }, timeout);
+
+        it("runs no slash command hooks for an unprotected non-default base", async () => {
+            const created: any[] = [];
+            const replies: any[] = [];
+            const scope = recordChecks(nock(API)
+                .post("/app/installations/44167724/access_tokens")
+                .reply(200, {token: "test", permissions: {issue_comments: "write"}})
+                .get(`${REPO}/collaborators/mdolinin/permission`)
+                .reply(200, {permission: "write"})
+                .get(`${REPO}/pulls/10`)
+                .reply(200, {
+                    number: 10, state: "open",
+                    head: {sha: "abc123", repo: {fork: false}},
+                    base: {ref: "feature-base"},
+                    changed_files: 1,
+                })
+                .post(`${REPO}/issues/comments/2080272675/reactions`, {content: 'eyes'})
+                .reply(200)
+                .get(`${REPO}/pulls/10/files`)
+                .reply(200, [{filename: "test.sh"}])
+                .get(`${REPO}/rules/branches/feature-base`).query(true).reply(200, [])
+                .get(`${REPO}/branches/feature-base/protection`).reply(404, {message: "Branch not protected"})
+                .get(`${REPO}/issues/comments/2080272675/reactions`)
+                .reply(200, [{id: 1, content: "eyes"}])
+                .delete(`${REPO}/issues/comments/2080272675/reactions/1`)
+                .reply(200)
+                .post(`${REPO}/issues/comments/2080272675/reactions`, {content: 'confused'})
+                .reply(200)
+                .post(`${REPO}/issues/10/comments`, (body: any) => {
+                    if (body?.body !== undefined) {
+                        replies.push(body);
+                    }
+                    return true;
+                })
+                .reply(200), created);
+            await probot.receive({name: "issue_comment", payload: slashCommandIssueCommentPayload});
+            expect(untrustedNotices(created)).toHaveLength(1);
+            expect(untrustedNotices(created)[0].head_sha).toBe("abc123");
+            expect(replies[0].body).toContain("base branch `feature-base` is untrusted");
+            expect(createPRCheckMock).not.toHaveBeenCalled();
+            expect(runWorkflowMock).not.toHaveBeenCalled();
+            expect(scope.pendingMocks()).toStrictEqual([]);
+        }, timeout);
+    });
+
     it("when PR opened with not valid .gha.yaml files, create pr-status check with status failed and annotate failures in PR changes", async () => {
         const annotationsForCheck = [{
             annotation_level: "failure" as "failure" | "warning" | "notice",

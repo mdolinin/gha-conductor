@@ -70,6 +70,26 @@ This also applies to a pull request that fixes a broken hook on the base branch 
 the PR still runs the base branch's broken hook, so its `pr-status` fails until the fix is merged.
 Merge such a fix with that check failing (an admin merge if `pr-status` is a required check).
 
+#### Only trusted base branches define a pull request's hooks
+
+A pull request can target any branch, including one that nobody reviews. So `onPullRequest`, `onPullRequestClose` and
+`onSlashCommand` hooks run only when the pull request's base branch is trusted:
+
+- it is the repository's default branch, or
+- changing it requires a pull request with at least one approving review, through an active ruleset
+  (a `pull_request` rule) or classic branch protection ("Require a pull request before merging" with required approvals).
+
+For any other base branch, no hooks of those types run. gha-conductor reports this on an informational
+`pr-hooks-untrusted-base` check (conclusion `neutral`, never blocking) that names the base branch and the reason, and logs a warning.
+A slash command on such a pull request gets a reply instead of runs. `onBranchMerge` and `onPush` hooks are not affected.
+
+The protection lookup is cached for 60 seconds per branch. It fails closed: if gha-conductor cannot read a branch's
+rulesets or branch protection, that base branch is untrusted (and the error is logged).
+
+Permissions: rulesets are read with the `Metadata` (read) permission that every GitHub App has.
+Classic branch protection can only be read with the `Administration` (read) repository permission. Grant it only if
+you protect non-default base branches with classic branch protection instead of rulesets; without it those branches are untrusted.
+
 Example of `.gha.yaml` file:
 
 ```yaml
@@ -472,6 +492,7 @@ sequenceDiagram
 - if PR is opened from fork
 - if PR is not mergeable
 - if PR has no files changed
+- if PR targets a base branch that is neither the default branch nor requires pull request review (see [Only trusted base branches define a pull request's hooks](#only-trusted-base-branches-define-a-pull-requests-hooks))
 
 ### When app will not trigger workflow on /slash command in PR comment
 
@@ -480,6 +501,7 @@ sequenceDiagram
 - if comment made by user that has no write access to the repository
 - if PR is opened from fork
 - if comment does not contain any slash command in the first line
+- if PR targets an untrusted base branch (see above)
 
 ## Persistence
 App uses PostgreSQL database to store information about which workflows should be triggered for each event and workflow executions that were triggered.
@@ -548,7 +570,9 @@ docker run -e APP_ID=<app-id> -e PRIVATE_KEY=<pem-value> -e WEBHOOK_SECRET=<secr
 ## Self-hosting
 
 1. [Register a new GitHub App](https://probot.github.io/docs/deployment/#register-the-github-app)
-2. Install the app on your account or organization
+2. Install the app on your account or organization. Optionally grant the `Administration` (read) repository permission,
+   needed only if pull requests target non-default branches protected by classic branch protection rather than rulesets
+   (see [Only trusted base branches define a pull request's hooks](#only-trusted-base-branches-define-a-pull-requests-hooks))
 3. Create a new PostgreSQL database
 4. Apply database migrations
     ```sh

@@ -61,6 +61,8 @@ default_permissions:
 
   # Repository creation, deletion, settings, teams, and collaborators.
   # https://developer.github.com/v3/apps/permissions/#permission-on-administration
+  # Optional: lets gha-conductor read classic branch protection of non-default PR base branches.
+  # Not needed when those branches are protected by rulesets (readable with metadata: read).
   # administration: read
 
   # Checks on code.
