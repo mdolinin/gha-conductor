@@ -54,7 +54,7 @@
     "@types/readable-stream": "^4.0.25",
     "@vitest/coverage-v8": "^5.1.2",
     "cross-var": "^1.1.0",
-    "dotenv-cli": "^11.0.0",
+    "dotenv-cli": "^11.1.0",
     "nock": "^15.0.7",
     "semantic-release": "^25.0.9",
     "smee-client": "^5.0.0",
