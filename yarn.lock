@@ -3904,9 +3904,9 @@ __metadata:
   languageName: node
   linkType: hard
 
-"dotenv-cli@npm:^11.0.0":
-  version: 11.0.0
-  resolution: "dotenv-cli@npm:11.0.0"
+"dotenv-cli@npm:^11.1.0":
+  version: 11.1.0
+  resolution: "dotenv-cli@npm:11.1.0"
   dependencies:
     cross-spawn: "npm:^7.0.6"
     dotenv: "npm:^17.1.0"
@@ -3914,7 +3914,8 @@ __metadata:
     minimist: "npm:^1.2.6"
   bin:
     dotenv: cli.js
-  checksum: 10c0/c3e6e58a484b3204eeb167a8f78c9cb04c4bae951069e7860eccbbbf96964e3bd808b3632dfe841e5d882b2c5d77c447f20abd06edd4db623ce719d94a7fb44e
+    dotenv-cli: cli.js
+  checksum: 10c0/fad9deb2933973600c47053e00fa3f58f1dd820eec8eb28ae0b90308cf748da511730fbeae5bf0ff7b786e33a0c3add9680faa691860a56956ebaac46eb2e8ea
   languageName: node
   linkType: hard
 
@@ -4519,7 +4520,7 @@ __metadata:
     cross-var: "npm:^1.1.0"
     dd-trace: "npm:^6.23.0"
     dotenv: "npm:^18.0.9"
-    dotenv-cli: "npm:^11.0.0"
+    dotenv-cli: "npm:^11.1.0"
     glob: "npm:^15.0.2"
     js-yaml: "npm:^4.3.2"
     json-schema-to-typescript: "npm:^16.0.0"
